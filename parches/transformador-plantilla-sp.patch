@@ -1,0 +1,175 @@
+diff --git a/.github/agents/transformador-plantilla-sp.agent.md b/.github/agents/transformador-plantilla-sp.agent.md
+index 242e062..c662ac5 100644
+--- a/.github/agents/transformador-plantilla-sp.agent.md
++++ b/.github/agents/transformador-plantilla-sp.agent.md
+@@ -323,84 +323,43 @@ Después de generar el documento, ejecutar el SP para cada TC con cuenta real.
+ 
+ **EJECUTAR** cuando la cuenta es real (existe en `ah_cuenta` o `vi_cuenta`).
+ 
+-**NO EJECUTAR — anotar pendiente** cuando `fuente_valor = supuesto_controlado`.
+-En ese caso reemplazar `RETURN @w_return` con:
++**Supuesto controlado** (`fuente_valor = supuesto_controlado`): resolver con el bucle de 5.2. Si tras el bucle no hay resultado definido, el caso se mantiene como supuesto con esta fórmula, sin inventar un retorno ni borrar el caso:
+ ```
+-`No ejecutado — supuesto_controlado: {razón}`
++`No ejecutado — supuesto_controlado: {razón}` + evidencia de cada iteración
+ ```
+ 
+-**NUNCA** dejar `RETURN @w_return` visible en el documento final.
++### 5.2 Bucle de resolución de supuestos
+ 
+-### 5.2 Script de ejecución temporal `_exec_{sp_name}_{tc_id}.py` (en `src/`)
++Máximo 4 iteraciones por caso. Cada iteración:
+ 
+-```python
+-import sys, os
+-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+-from config.coneccion import get_connection
++1. **Elegir datos**: consultar el árbol de hijos y el grafo del SP (`src/scripts/datos_qa.py hijos <sp>`, contexto Graphify de profundidad 4) y el bloque `perfil-json` del mapa (`datos_qa.py perfil`). Estado de la lectura del grafo: `NO_INFORMADO`, `LEIDO_OK` o `LEIDO_CON_HALLAZGOS`.
++2. **Preparar fixture** solo en `SYBASE02` (test). Registrar la línea base de la secuencia antes del fixture.
++3. **EXEC** con los datos elegidos, con `transformar_tc.py exec` (5.3).
++4. **POST**: borrar solo lo creado por la ejecución (clave mayor que la línea base). Nunca borrar por `MAX()` ni por patrón amplio. Si el fixture modificó una fila existente (configuración, parámetro, cuenta), guardar el valor previo antes y restaurarlo al terminar. Verificar conteo 0 de filas nuevas y valores originales restaurados después. Si la restauración falla, notificarlo como novedad en el documento y en la respuesta, con la fila afectada y el valor que quedó, y recomendar probar el caso con otros datos de prueba que no requieran modificar esa fila.
++5. **Clasificar** el retorno con `transformar_tc.py clasificar` (5.4). Si el resultado es el esperado, cerrar el caso. Si no, volver al paso 1 con lo aprendido.
+ 
+-conn = get_connection()
+-stmt = conn.jconn.createStatement()
+-stmt.setQueryTimeout(180)
+-
+-sql = """
+-DECLARE @return_code int,
+-        {output_var_declares}
+-
+-EXEC @return_code = {db}..{sp_name}
+-    {parametros_del_tc_con_valores_reales},
+-    {output_params_OUT}
+-
+-SELECT @return_code AS return_code, {output_selects}
+-"""
+-
+-has_rs = stmt.execute(sql)
+-result = None
+-for _ in range(500):
+-    if has_rs:
+-        rs = stmt.getResultSet()
+-        meta = rs.getMetaData()
+-        n = meta.getColumnCount()
+-        cols = [str(meta.getColumnName(i)) for i in range(1, n+1)]
+-        if 'return_code' in cols:
+-            while rs.next():
+-                result = {cols[i-1]: str(rs.getString(i)) if rs.getString(i) else 'NULL'
+-                          for i in range(1, n+1)}
+-        rs.close()
+-    else:
+-        if stmt.getUpdateCount() == -1:
+-            break
+-    has_rs = stmt.getMoreResults()
++**NUNCA** dejar `RETURN @w_return` visible en el documento final.
+ 
+-stmt.close()
+-conn.close()
+-print(result)
+-```
++### 5.3 Herramienta de ejecución y registro: `src/scripts/transformar_tc.py`
+ 
+-Ejecutar: `python -u _exec_{sp_name}_{tc_id}.py`
+-Eliminar inmediatamente: `Remove-Item _exec_{sp_name}_{tc_id}.py`
++Los pasos mecánicos los hace el script; no se escribe ningún `_exec_*.py` ni se arma el EXEC a mano. Todos los subcomandos usan `python -X utf8 src/scripts/transformar_tc.py`.
+ 
+-### 5.3 Actualización del resultado esperado
++| Necesidad | Subcomando |
++|---|---|
++| Ejecutar el EXEC del TC tal como está en el documento (solo `SYBASE02`; rechaza SQL con escrituras o sentencias prohibidas) y obtener `return_code`, outputs y mensajes en JSON | `exec --documento <doc> --tc TCnn --servidor-esperado SYBASE02` |
++| Clasificar un código de error (categoría nativa y acción; para códigos de aplicación trae el texto de `cobis..cl_errores`, que es la fuente de verdad) | `clasificar --codigo <n> --servidor-esperado SYBASE02` |
++| Escribir la línea `**Resultado esperado:**` (`return`, `msg`, `error_hijo` o `no_ejecutado` con evidencia de cada iteración) | `resultado --documento <doc> --tc TCnn --tipo <tipo> ...` |
++| Eliminar `@o_x = NULL OUTPUT` | `limpiar --documento <doc>` |
++| Verificar UTF-8 y que no haya `?` en lugar de acentos | `codificacion --documento <doc>` |
++| Verificación final y resumen de conteos | `cierre --documento <doc>` |
+ 
+-Reemplazar la línea `**Resultado esperado:**` con el valor real capturado:
++Lo que sigue siendo tuyo: elegir los datos desde la BD, diseñar el fixture y el POST, decidir el ajuste de parámetros y redactar el cierre.
+ 
+-**Ejecución exitosa o falla controlada** (`return_code` disponible):
+-```
+-`RETURN {return_code}` — {descripcion_original} (verificado {YYYY-MM-DD}). `o_neto={o_neto}`, `o_ssn={o_ssn}`.
+-```
++**Ajuste de parámetros por ejecución real**: si el EXEC falla por el valor elegido (validación previa, FK, NOT NULL) y no por el SP, cambiar el parámetro, reejecutar y dejar en el caso una línea `Ajuste:` con valor anterior, valor nuevo y motivo. Los valores salen de la BD, nunca de una suposición.
+ 
+-**SP lanza excepción via sp_cerror/raiserror**:
+-```
+-`RETURN error_hijo` — {sp_hijo}: {mensaje_error} ({YYYY-MM-DD}). {nota_contexto}.
+-```
+-
+-### 5.4 Casos especiales
++### 5.4 Clasificar el resultado
+ 
+-| Situación | Resultado típico | Acción |
+-|-----------|-----------------|--------|
+-| `@s_ssn` repetido entre TCs | Excepción duplicate key | `RETURN error_hijo`; anotar colisión; reejecutar con `@s_ssn` diferente |
+-| Usuario no configurado como cajero | Excepción CAJERO NO REGISTRADO | `RETURN error_hijo`; anotar config faltante en BD |
+-| Causal sin contabilización | Excepción CAUSA NO POSEE CONTABILIZACION | `RETURN error_hijo`; anotar config faltante |
+-| Cuenta sintética (supuesto_controlado) | No ejecutable | Reemplazar con `` `No ejecutado — supuesto_controlado: {razón}` `` |
++Para cada retorno no cero o excepción, usar `clasificar` y seguir su acción. Para `RETURN error_hijo` el mensaje exacto es el de `cobis..cl_errores`; no se copia ningún mensaje a este documento ni al prompt. Registrar con `resultado --tipo error_hijo --sp-hijo <sp> --mensaje "<texto del catálogo>"`.
+ 
+ ---
+ 
+@@ -408,18 +367,20 @@ Reemplazar la línea `**Resultado esperado:**` con el valor real capturado:
+ 
+ 1. **NO** incluir sección `## CONFIG` en el documento final.
+ 2. **NO** incluir sección `## DICCIONARIO SP-REST` ni lógica REST/gRPC.
+-3. **POST SQL**: siempre `ORDER BY tm_hora DESC`.
+-4. **PRE SQL**: valores literales absolutos. Prohibidas variables SQL (`@var`).
+-5. **PRE exitoso**: incluir baseline `SELECT MAX(tm_hora) AS hora_pre`.
++3. **POST SQL**: ordenar por la columna de secuencia que define el mapa del SP (p. ej. `ORDER BY tm_hora DESC` en AH/VI; en otros módulos, la columna de clave o secuencial que se obtiene con `sp_help` y el código del SP).
++4. **PRE SQL**: valores literales absolutos. Prohibidas variables SQL (`@var`). Excepción: la línea base se lee en el PRE y el POST usa ese valor literal, anotado en el propio PRE.
++5. **PRE exitoso**: incluir la línea base de la secuencia que define el mapa (AH/VI: `SELECT MAX(tm_hora) AS hora_pre`; en otros módulos: `SELECT MAX(<clave>)` o la tabla de secuenciales que use el SP, identificada en su código).
+ 6. **POST error**: incluir comentario `-- Condicion: sin nuevas filas (SP retorno antes de delegar; {motivo})`.
+ 7. **Numeración TC**: `TCNN` secuencial global (2 dígitos, cero-rellenado). No reinicia por grupo.
+ 8. **Archivo de salida**: `insumos/{sp_name}/entregable/casos_prueba_{sp_name}.md`.
+ 9. **Separadores**: línea `---` después de cada TC y entre secciones.
+-10. **EXEC SQL**: DECLARE completo + EXEC con valores reales + SELECT outputs + `GO`.
++10. **EXEC SQL**: DECLARE completo + EXEC con valores reales + SELECT outputs + `GO`. Los parámetros de salida se pasan como `@o_x = @o_x OUTPUT`; **nunca** `@o_x = NULL OUTPUT`. Ejecutar `limpiar` sobre el documento.
+ 11. **Credenciales**: NUNCA hardcodear IP, usuario ni contraseña. Siempre via `config/coneccion.py` que lee `.env`.
+-12. **Scripts temporales**: eliminar `_diag_*.py` y `_exec_*.py` inmediatamente tras capturar output.
++12. **Scripts temporales**: no se crean (`transformar_tc.py exec` ejecuta sin archivos). Si el diagnóstico de la FASE 2 genera `_diag_*.py`, eliminarlo tras capturar.
+ 13. **Fecha de diagnóstico**: incluir `YYYY-MM-DD` real en el header del documento.
+-14. **`RETURN @w_return`**: es solo un marcador interno de generación. El documento final NUNCA debe contenerlo.
++14. **Codificación**: UTF-8 en todo el flujo (`python -X utf8`). Verificar con `transformar_tc.py codificacion`; debe dar 0 `?` entre letras.
++15. **Ajuste de parámetros por ejecución real**: ver 5.3 (línea `Ajuste:`).
++16. **`RETURN @w_return`**: es solo un marcador interno de generación. El documento final NUNCA debe contenerlo.
+ 
+ ---
+ 
+@@ -457,3 +418,34 @@ No finalizar si falla alguna de las siguientes reglas:
+ 4. Ningún TC contiene el marcador no resuelto `RETURN @w_return`.
+ 5. Separadores `---` colocados correctamente al final de cada TC y entre secciones.
+ 6. Todos los scripts temporales (`_diag_*.py`, `_exec_*.py`) eliminados del directorio `src/`.
++7. `transformar_tc.py cierre --documento <doc>` termina sin problemas (cubre 3, 4, 6, codificación, `NULL OUTPUT` y el validador). Su resumen de conteos es el que se informa.
++
++---
++
++## Salida esperada al usuario (obligatoria)
++
++Al finalizar, responder con un bloque de cierre operativo con:
++
++1. Estado general (`COMPLETADO`, `COMPLETADO_CON_AJUSTES`, `BLOQUEADO`).
++2. Ruta real del archivo entregable.
++3. Resumen de ejecución (`TCs totales`, `RETURN <codigo>`, `RETURN error_hijo`, `supuesto_controlado`).
++4. Confirmación de limpieza de temporales (`_diag_*.py`, `_exec_*.py`).
++
++Después de ese bloque, **como última parte del mensaje**, incluir la **tarjeta roja**.
++
++## Tarjeta roja de cierre (H-110)
++
++Objetivo: igual que en los agentes 01-03, dejar al tester un cierre accionable al final del chat.
++
++- La tarjeta roja debe ir al final del mensaje.
++- Debe iniciar con `🟥 TARJETA ROJA — SIGUIENTE PASO SUGERIDO`.
++- El cierre informa lo resuelto por el bucle de 5.2 y lo que quedó como supuesto, con la evidencia de cada iteración. No ofrece volver a iterar: el bucle ya se ejecutó.
++- Si quedan TCs con `RETURN error_hijo` sin resolver, listar cada uno con su mensaje de `cobis..cl_errores` y la causa identificada.
++
++Formato mínimo recomendado:
++
++```text
++🟥 TARJETA ROJA — SIGUIENTE PASO SUGERIDO
++- Resueltos: <TCs resueltos por el bucle, con su retorno>.
++- Supuestos mantenidos: <TCs con su razón y evidencia de las 4 iteraciones>.
++```

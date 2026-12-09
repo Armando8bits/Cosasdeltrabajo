@@ -1,0 +1,357 @@
+#!/usr/bin/env python
+"""Pasos deterministas del transformador de plantilla (agente transformador-plantilla-sp).
+
+Sirve a cualquier SP: no guarda códigos, tablas ni mensajes de un procedimiento concreto. Los mensajes de
+aplicación se leen de cobis..cl_errores (fuente de verdad); aquí solo hay categorías de error nativas de Sybase.
+
+  python -X utf8 src/scripts/transformar_tc.py exec        --documento <doc> --tc TC01 --servidor-esperado SYBASE02
+  python -X utf8 src/scripts/transformar_tc.py clasificar  --codigo 2601 [--servidor-esperado SYBASE02]
+  python -X utf8 src/scripts/transformar_tc.py resultado   --documento <doc> --tc TC01 --tipo return --codigo 0 --descripcion "..."
+  python -X utf8 src/scripts/transformar_tc.py limpiar     --documento <doc>
+  python -X utf8 src/scripts/transformar_tc.py codificacion --documento <doc>
+  python -X utf8 src/scripts/transformar_tc.py cierre      --documento <doc>
+"""
+
+import argparse
+import datetime
+import json
+import re
+import sys
+from pathlib import Path
+
+SRC = Path(__file__).resolve().parents[1]
+ENCABEZADO_TC_RE = re.compile(r"^###\s+(TC\d+\w*)\b.*$", re.MULTILINE)
+FIN_BLOQUE_RE = re.compile(r"^#{2,3}\s", re.MULTILINE)
+NULL_OUT_RE = re.compile(r"^[ \t]*(@o_\w+)[ \t]*=[ \t]*NULL[ \t]+OUT(?:PUT)?[ \t]*(,?)[ \t]*\r?\n", re.MULTILINE | re.IGNORECASE)
+RESULTADO_RE = re.compile(r"^\*\*Resultado esperado:\*\*.*$", re.MULTILINE)
+RETURN_VAR_RE = re.compile(r"RETURN\s+@w_return", re.IGNORECASE)
+INTERROGACION_RE = re.compile(r"(?<=[A-Za-zÁÉÍÓÚÜáéíóúüñÑ])\?(?=[A-Za-zÁÉÍÓÚÜáéíóúüñÑ])")
+SQL_FENCE_RE = re.compile(r"```sql\s*\n(.*?)```", re.DOTALL)
+ESCRITURA_BLOQUE_RE = re.compile(r"(?i)\b(insert|update|delete|drop|create|truncate|alter|grant|revoke)\b")
+
+# Categorías nativas de Sybase: no pertenecen a ningún SP. Código → (categoría, acción).
+CATEGORIAS = {
+    "DUPLICADO": ("clave duplicada", "Reejecutar con otro valor de la clave; anotar la colisión.", (2601, 2627)),
+    "FK": ("violación de clave foránea",
+           "El camino ejecutado escribe un hijo sin su padre: cambiar el parámetro que elige esa rama "
+           "(leerlo en el código del SP) o crear el padre en el fixture con su POST.", (546, 547)),
+    "NOT_NULL": ("nulo en columna obligatoria", "Error del EXEC o del dato, no del SP: pasar un valor real.", (515,)),
+    "CONVERSION": ("conversión o valor fuera de rango",
+                   "Registrar `Msg n, Level n, State n` como resultado si es el efecto buscado; si no, corregir el valor.",
+                   (241, 242, 245, 247, 249, 256, 257, 8114)),
+    "SP_NO_EXISTE": ("procedimiento u objeto inexistente", "Verificar base, nombre y permisos antes de seguir.", (208, 2812)),
+    "SINTAXIS": ("sintaxis o variable no declarada", "Corregir el EXEC del documento.", (102, 137, 156, 170, 174)),
+    "BLOQUEO": ("bloqueo o transacción", "Reintentar; confirmar trancount 0 antes de continuar.", (1205, 3902, 3903)),
+}
+ACCION_APLICACION = ("error de aplicación (catálogo cl_errores)",
+                     "`RETURN error_hijo` con el texto del catálogo. Identificar en el código del SP qué dato de la "
+                     "base provoca esa validación y elegir un valor que ya la cumpla; no modificar configuración compartida.")
+ACCION_DESCONOCIDO = ("código no categorizado", "Leer el código del SP o del hijo que lo emite; consultar cl_errores.")
+
+
+def clasificar_codigo(codigo):
+    """{codigo, categoria, descripcion, accion}. Solo conoce categorías nativas; el mensaje de aplicación va aparte."""
+    codigo = int(codigo)
+    for nombre, (descripcion, accion, codigos) in CATEGORIAS.items():
+        if codigo in codigos:
+            return {"codigo": codigo, "categoria": nombre, "descripcion": descripcion, "accion": accion}
+    if codigo >= 20000:
+        descripcion, accion = ACCION_APLICACION
+        return {"codigo": codigo, "categoria": "APLICACION", "descripcion": descripcion, "accion": accion}
+    descripcion, accion = ACCION_DESCONOCIDO
+    return {"codigo": codigo, "categoria": "DESCONOCIDO", "descripcion": descripcion, "accion": accion}
+
+
+def mensaje_catalogo(ejecutar_lote, conn, codigo):
+    """Texto de cobis..cl_errores para un código, o None si no existe. Solo lectura."""
+    res = ejecutar_lote(conn, "SELECT mensaje FROM cobis..cl_errores WHERE numero = %d" % int(codigo))
+    for tabla in res["resultados"]:
+        if tabla["filas"]:
+            return (tabla["filas"][0][0] or "").strip()
+    return None
+
+
+# ── documento ──
+
+def bloques(texto):
+    """{tc: (inicio, fin)} con las posiciones del bloque de cada caso."""
+    posiciones = {}
+    for m in ENCABEZADO_TC_RE.finditer(texto):
+        sig = FIN_BLOQUE_RE.search(texto, m.end())
+        posiciones[m.group(1)] = (m.start(), sig.start() if sig else len(texto))
+    return posiciones
+
+
+def bloque_de(texto, tc):
+    pos = bloques(texto).get(tc)
+    if pos is None:
+        raise ValueError("el documento no tiene el caso %s" % tc)
+    return texto[pos[0]:pos[1]]
+
+
+def sql_de_ejecucion(bloque):
+    """Primer bloque ```sql del caso (plantilla de ejecución del SP)."""
+    m = SQL_FENCE_RE.search(bloque)
+    if not m:
+        raise ValueError("el caso no trae bloque sql de ejecución")
+    return m.group(1).strip()
+
+
+# ── limpiar ──
+
+def limpiar(texto):
+    """(texto, n): quita `@o_x = NULL OUTPUT`. Si el EXEC no trae `@o_x = @o_x OUT`, lo convierte en esa forma."""
+    cuenta = 0
+    salida = []
+    # se trabaja por caso para decidir con las líneas del mismo EXEC
+    pos_orden = sorted(bloques(texto).values())
+    cursor = 0
+    for inicio, fin in pos_orden:
+        salida.append(texto[cursor:inicio])
+        bloque = texto[inicio:fin]
+
+        def reemplazo(m, bloque=bloque):
+            nonlocal cuenta
+            nombre = m.group(1)
+            cuenta += 1
+            if re.search(r"(?im)^\s*%s\s*=\s*%s\s+OUT(?:PUT)?\b" % (re.escape(nombre), re.escape(nombre)), bloque):
+                return ""
+            return "    %s = %s OUTPUT%s\n" % (nombre, nombre, m.group(2))
+
+        salida.append(NULL_OUT_RE.sub(reemplazo, bloque))
+        cursor = fin
+    salida.append(texto[cursor:])
+    nuevo = "".join(salida)
+    # una coma sobrante antes de `SELECT`/`GO` tras quitar la última línea de parámetros
+    nuevo = re.sub(r",([ \t]*\r?\n[ \t]*\r?\n?[ \t]*(?:SELECT|GO)\b)", r"\1", nuevo)
+    return nuevo, cuenta
+
+
+# ── codificación ──
+
+def revisar_codificacion(datos):
+    """{ok, caracteres_reemplazo, interrogaciones_en_palabras, lineas}: UTF-8 estricto y sin `?` por acento."""
+    try:
+        texto = datos.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return {"ok": False, "error": "no es UTF-8: %s" % exc, "caracteres_reemplazo": 0,
+                "interrogaciones_en_palabras": 0, "lineas": []}
+    lineas = [i + 1 for i, linea in enumerate(texto.splitlines()) if INTERROGACION_RE.search(linea)]
+    reemplazo = texto.count("�")
+    return {"ok": not lineas and reemplazo == 0, "caracteres_reemplazo": reemplazo,
+            "interrogaciones_en_palabras": len(INTERROGACION_RE.findall(texto)), "lineas": lineas[:20]}
+
+
+# ── resultado esperado ──
+
+def linea_resultado(tipo, codigo=None, descripcion="", fecha=None, outputs=None, msg=None, sp_hijo="",
+                    mensaje="", razon="", evidencias=None):
+    fecha = fecha or datetime.date.today().isoformat()
+    if tipo == "return":
+        salida = "`RETURN %s`" % int(codigo)
+        if descripcion:
+            salida += " — %s (verificado %s)." % (descripcion.rstrip("."), fecha)
+        if outputs:
+            salida += " " + ", ".join("`%s=%s`" % (k, v) for k, v in outputs.items()) + "."
+        return "**Resultado esperado:** " + salida
+    if tipo == "msg":
+        n, nivel, estado = msg
+        return "**Resultado esperado:** `Msg %d, Level %d, State %d`%s" % (
+            n, nivel, estado, " — %s (verificado %s)." % (descripcion.rstrip("."), fecha) if descripcion else "")
+    if tipo == "error_hijo":
+        if not (sp_hijo and mensaje):
+            raise ValueError("error_hijo exige --sp-hijo y --mensaje (texto de cl_errores)")
+        return "**Resultado esperado:** `RETURN error_hijo` — %s: %s (%s)%s" % (
+            sp_hijo, mensaje, fecha, " " + descripcion if descripcion else "")
+    if tipo == "no_ejecutado":
+        if not razon.strip():
+            raise ValueError("no_ejecutado exige --razon")
+        salida = "**Resultado esperado:** `No ejecutado — supuesto_controlado: %s`" % razon.strip()
+        if evidencias:
+            salida += " Evidencia: " + " | ".join("iteración %d: %s" % (i + 1, e) for i, e in enumerate(evidencias))
+        return salida
+    raise ValueError("tipo desconocido: %s" % tipo)
+
+
+def poner_resultado(texto, tc, linea):
+    pos = bloques(texto).get(tc)
+    if pos is None:
+        raise ValueError("el documento no tiene el caso %s" % tc)
+    inicio, fin = pos
+    bloque = texto[inicio:fin]
+    if not RESULTADO_RE.search(bloque):
+        raise ValueError("el caso %s no trae la línea **Resultado esperado:**" % tc)
+    return texto[:inicio] + RESULTADO_RE.sub(lambda _m: linea, bloque, count=1) + texto[fin:]
+
+
+# ── cierre ──
+
+def revisar_cierre(texto, ruta_src=SRC):
+    """Lista de problemas del documento antes de entregarlo (vacía = listo)."""
+    problemas = []
+    if RETURN_VAR_RE.search(texto):
+        problemas.append("queda `RETURN @w_return` en el documento")
+    if NULL_OUT_RE.search(texto):
+        problemas.append("quedan líneas `@o_x = NULL OUTPUT`")
+    cod = revisar_codificacion(texto.encode("utf-8"))
+    if not cod["ok"]:
+        problemas.append("codificación: %d `?` entre letras, %d caracteres de reemplazo"
+                         % (cod["interrogaciones_en_palabras"], cod["caracteres_reemplazo"]))
+    for patron in ("_diag_*.py", "_exec_*.py"):
+        for archivo in Path(ruta_src).glob(patron):
+            problemas.append("temporal sin borrar: %s" % archivo.name)
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import validate_external_tc
+    resultado = validate_external_tc.validate(texto)
+    violaciones = resultado[0] if isinstance(resultado, tuple) else resultado
+    for v in violaciones:
+        problemas.append("validador %s (línea %s): %s" % (v.get("tipo"), v.get("linea"), v.get("detalle", "")))
+    return problemas
+
+
+def resumen(texto):
+    """Conteo de casos por tipo de resultado esperado."""
+    conteo = {"total": 0, "return": 0, "msg": 0, "error_hijo": 0, "no_ejecutado": 0, "sin_resultado": 0}
+    for tc in bloques(texto):
+        conteo["total"] += 1
+        m = RESULTADO_RE.search(bloque_de(texto, tc))
+        linea = m.group(0) if m else ""
+        if "No ejecutado" in linea:
+            conteo["no_ejecutado"] += 1
+        elif "RETURN error_hijo" in linea:
+            conteo["error_hijo"] += 1
+        elif re.search(r"RETURN\s+-?\d+", linea):
+            conteo["return"] += 1
+        elif re.search(r"Msg\s+\d+", linea):
+            conteo["msg"] += 1
+        else:
+            conteo["sin_resultado"] += 1
+    return conteo
+
+
+# ── exec ──
+
+def ejecutar_tc(conectar, texto, tc, servidor_esperado):
+    """Ejecuta el EXEC del caso en una conexión propia y devuelve {estado, return_code, outputs, mensajes}."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ejecutar_casos_qa as eq
+    sql = sql_de_ejecucion(bloque_de(texto, tc))
+    codigo = eq._codigo_sql(sql)
+    if eq.PROHIBIDAS_RE.search(codigo) or ESCRITURA_BLOQUE_RE.search(codigo):
+        return {"estado": "SQL_NO_PERMITIDO", "tc": tc, "return_code": None, "outputs": {}, "mensajes": []}
+    conn = conectar()
+    try:
+        servidor = (eq.escalar(eq.ejecutar_lote(conn, "SELECT @@servername")) or "").strip()
+        if not eq.servidor_permitido(servidor, servidor_esperado):
+            return {"estado": "SERVIDOR_NO_PERMITIDO", "tc": tc, "servidor": servidor, "return_code": None,
+                    "outputs": {}, "mensajes": []}
+        salida = {"estado": "EJECUTADO", "tc": tc, "servidor": servidor, "return_code": None, "outputs": {},
+                  "mensajes": []}
+        for lote in eq.lotes_de(sql):
+            res = eq.ejecutar_lote(conn, lote)
+            salida["mensajes"].extend(res["mensajes"])
+            for tabla in res["resultados"]:
+                if "return_code" in [c.lower() for c in tabla["cols"]] and tabla["filas"]:
+                    fila = tabla["filas"][0]
+                    for col, valor in zip(tabla["cols"], fila):
+                        if col.lower() == "return_code":
+                            salida["return_code"] = valor
+                        else:
+                            salida["outputs"][col] = valor
+            if res["errores"]:
+                salida["estado"] = "ERROR_EN_EXEC"
+        return salida
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 - cierre best-effort
+            pass
+
+
+# ── línea de comandos ──
+
+def _leer(ruta):
+    return Path(ruta).read_text(encoding="utf-8")
+
+
+def _escribir(ruta, texto):
+    Path(ruta).write_text(texto, encoding="utf-8", newline="")
+
+
+def main(argv=None, conectar=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    p = argparse.ArgumentParser(description="Pasos deterministas del transformador de plantilla")
+    sub = p.add_subparsers(dest="comando", required=True)
+    for nombre in ("exec", "resultado", "limpiar", "codificacion", "cierre"):
+        s = sub.add_parser(nombre)
+        s.add_argument("--documento", required=True)
+    s = sub.choices["exec"]
+    s.add_argument("--tc", required=True)
+    s.add_argument("--servidor-esperado", required=True)
+    s = sub.choices["resultado"]
+    s.add_argument("--tc", required=True)
+    s.add_argument("--tipo", required=True, choices=("return", "msg", "error_hijo", "no_ejecutado"))
+    s.add_argument("--codigo")
+    s.add_argument("--descripcion", default="")
+    s.add_argument("--msg", help="n,level,state")
+    s.add_argument("--sp-hijo", default="")
+    s.add_argument("--mensaje", default="")
+    s.add_argument("--razon", default="")
+    s.add_argument("--evidencia", action="append", default=[])
+    s.add_argument("--output", action="append", default=[], help="nombre=valor")
+    s = sub.add_parser("clasificar")
+    s.add_argument("--codigo", required=True, type=int)
+    s.add_argument("--servidor-esperado", default="")
+    args = p.parse_args(argv)
+
+    if args.comando == "clasificar":
+        info = clasificar_codigo(args.codigo)
+        if info["categoria"] == "APLICACION" and args.servidor_esperado:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import ejecutar_casos_qa as eq
+            conn = (conectar or eq.conectar_sybase)()
+            try:
+                info["mensaje_catalogo"] = mensaje_catalogo(eq.ejecutar_lote, conn, args.codigo)
+            finally:
+                conn.close()
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    texto = _leer(args.documento)
+    if args.comando == "exec":
+        if conectar is None:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import ejecutar_casos_qa as eq
+            conectar = eq.conectar_sybase
+        res = ejecutar_tc(conectar, texto, args.tc, args.servidor_esperado)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["estado"] == "EJECUTADO" else 1
+    if args.comando == "resultado":
+        msg = tuple(int(x) for x in args.msg.split(",")) if args.msg else None
+        outputs = dict(o.split("=", 1) for o in args.output) or None
+        linea = linea_resultado(args.tipo, codigo=args.codigo, descripcion=args.descripcion, msg=msg,
+                                sp_hijo=args.sp_hijo, mensaje=args.mensaje, razon=args.razon,
+                                evidencias=args.evidencia, outputs=outputs)
+        _escribir(args.documento, poner_resultado(texto, args.tc, linea))
+        print(linea)
+        return 0
+    if args.comando == "limpiar":
+        nuevo, n = limpiar(texto)
+        if n:
+            _escribir(args.documento, nuevo)
+        print(json.dumps({"lineas_corregidas": n}))
+        return 0
+    if args.comando == "codificacion":
+        res = revisar_codificacion(Path(args.documento).read_bytes())
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res["ok"] else 1
+    if args.comando == "cierre":
+        problemas = revisar_cierre(texto)
+        print(json.dumps({"resumen": resumen(texto), "problemas": problemas}, ensure_ascii=False, indent=2))
+        return 0 if not problemas else 1
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

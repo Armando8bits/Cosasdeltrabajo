@@ -1,0 +1,26 @@
+diff --git a/src/scripts/validate_external_tc.py b/src/scripts/validate_external_tc.py
+index 69b0339..58b5b14 100644
+--- a/src/scripts/validate_external_tc.py
++++ b/src/scripts/validate_external_tc.py
+@@ -120,6 +120,9 @@ RETURN_VAR = re.compile(r'RETURN\s+@')
+ # un RETURN de aplicacion). Exige los 3 campos numericos completos (mensaje/level/state); un "Msg"
+ # incompleto (falta Level o State) NO matchea -> sigue cayendo en RETURN_AUSENTE mas abajo.
+ SQL_EXCEPTION_PATTERN = re.compile(r'Msg\s+\d+\s*,\s*Level\s+\d+\s*,\s*State\s+\d+', re.IGNORECASE)
++# Caso no ejecutable tras el bucle de supuestos (etiqueta definida por el transformador de plantilla):
++# `No ejecutado — supuesto_controlado: <razon>`. No inventa retorno; exige razon no vacia.
++NO_EJECUTADO_PATTERN = re.compile(r'No ejecutado\s*[—–\-]\s*supuesto_controlado\s*:\s*[^\s`]+', re.IGNORECASE)
+ 
+ 
+ def validate(content):
+@@ -166,9 +169,9 @@ def validate(content):
+                 viol.append(dict(linea=res_lineno, tipo='RETURN_VARIABLE',
+                                  detalle=f"Resultado esperado usa una VARIABLE, no un codigo: '{res_txt.strip()[:60]}'",
+                                  ejemplo='**Resultado esperado:** `RETURN 0`  (el codigo numerico real del caso)'))
+-            elif not RETURN_NUM.search(res_txt) and not SQL_EXCEPTION_PATTERN.search(res_txt):
++            elif not RETURN_NUM.search(res_txt) and not SQL_EXCEPTION_PATTERN.search(res_txt) and not NO_EJECUTADO_PATTERN.search(res_txt):
+                 viol.append(dict(linea=res_lineno, tipo='RETURN_AUSENTE',
+-                                 detalle=f"Resultado esperado sin `RETURN <entero>` ni `Msg <n>, Level <n>, State <n>`: '{res_txt.strip()[:60]}'",
++                                 detalle=f"Resultado esperado sin `RETURN <entero>` ni `Msg <n>, Level <n>, State <n>` ni `No ejecutado — supuesto_controlado: <razon>`: '{res_txt.strip()[:60]}'",
+                                  ejemplo='**Resultado esperado:** `RETURN 41001`  o  **Resultado esperado:** `Msg 249, Level 16, State 1`'))
+ 
+     # --- filas de parametro sin negrita (fuera de fences) ---
