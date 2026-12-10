@@ -29,14 +29,34 @@ La corrida del 2026-12-09 en el trabajo (chat `chat12-9-26.json`) terminó en es
 
 ## 3. Cambios por archivo
 
-### `.github/agents/agente-qa-auto-04-transformador-plantilla-sp.agent.md` (reescrito, UTF-8, 97 líneas)
+### `.github/agents/agente-qa-auto-04-transformador-plantilla-sp.agent.md` (reescrito, UTF-8, 127 líneas)
 - Paso 2: `correr_agente_04.py --consolidado ... --sp ...` en lugar de `generate_dml_sybase.py --execute`.
 - Paso 4: revisión de la intención de los PRE con `transformar_tc.py pre`.
 - Paso 5: bucle de hasta 4 iteraciones (datos del grafo y del `perfil-json`, `pre`, `clasificar`, reejecución con `--casos`, línea `Ajuste:`), sin crear fixtures mientras H-63 siga vigente.
 - Paso 6: `codificacion` y `cierre`.
 - Reporte: la tarjeta de `cierre_agente_04.py` se copia literal.
+- Paso 7 (cierre): estado general (`COMPLETADO`, `COMPLETADO_CON_AJUSTES`, `BLOQUEADO`), ruta y SHA-256, resumen de ejecución, cierre del bucle con las tres viñetas H-110 (Resueltos / Supuestos mantenidos / Ajuste adicional), confirmación de limpieza y, al final, la tarjeta de `cierre_agente_04.py` copiada literal.
+- Secciones **Manejo de errores** y **Validaciones de cierre** (7 puntos), adaptadas de la versión v1.0.
 - PROHIBIDO: `--execute`, otro servidor distinto de `SYBASE02`, `transformar_tc.py exec`, `pre --ejecutar-dml`, reescribir el esperado, dejar `RETURN @w_return`, pasar contraseñas por la línea de comandos.
 - `argument-hint` con el formato `Obligatorios: insumo_consolidado=... archivo_sp=...` que exige `test_resolver_entrada.py`.
+
+### Fusión con `transformador-plantilla-sp.agent.md` (v1.0 + nuestra edición): qué se llevó y qué no
+
+| Contenido de la versión anterior | Destino |
+|---|---|
+| Reglas 10, 12, 14, 15, 16, 17 (EXEC completo sin `NULL OUTPUT`, sin temporales, UTF-8, `Ajuste:`, `-- Espera:`, nunca `RETURN @w_return`) | Llevadas: pasos 4 a 6, PROHIBIDO y validaciones de cierre |
+| Regla 11 (credenciales) | Llevada a PROHIBIDO |
+| Regla 13 (fecha del diagnóstico) | No hace falta: el documento de C ya trae `**Fecha:**` |
+| Reglas 3, 4, 5, 6 (orden del POST, PRE con valores literales, línea base `MAX(tm_hora)`, comentario de POST de error) | **No aplican**: en C el PRE/POST los genera `qa_manual_caso.py` con respaldo `SELECT INTO`, controles `chk_*` y restitución por diferencias, no con consultas de línea base |
+| Reglas 1, 2 y "Exclusiones" (sin `## CONFIG` ni `## DICCIONARIO SP-REST`) | **No aplican** en este agente: `validate_external_tc.py` (agente 05) agrega CONFIG, DICCIONARIO y EJECUCION POR GRUPOS como scaffolding de la plantilla del banco |
+| Fases 1 a 4 (parseo del consolidado, diagnóstico de BD, mapeo de cuentas, generación del documento) | Sustituidas por `correr_agente_04.py` (árbol de hijos, mapa/perfil, `generate_dml_sybase.py`, validadores) |
+| Fase 5.2 (`_exec_*.py` con jaydebeapi) y "NO EJECUTAR — anotar pendiente" | Descartadas: la ejecución es la de `ejecutar_casos_qa.py` |
+| Manejo de errores | Llevado, adaptado |
+| Validaciones de cierre 1 a 7 | Llevadas, adaptadas al validador de C |
+| Salida esperada al usuario | Llevada (paso 7) |
+| Tarjeta roja H-110 (formato "Resueltos / Supuestos mantenidos / Ajuste adicional") | Se conserva el contenido como viñetas del cierre del bucle y la tarjeta literal de C va al final. **Decisión por confirmar:** si prefieres un solo bloque con el formato H-110 exacto como tarjeta, hay que añadirlo al script `cierre_agente_04.py` (el agente no debe reescribir la tarjeta) |
+
+Las reglas de formato marcadas "no aplican" se descartaron por reemplazo del mecanismo, no por olvido; se comprobó que la lógica equivalente vive en `qa_manual_caso.py`, `validate_external_tc.py` y `ejecutar_casos_qa.py`, pero no se comparó cada regla contra el código línea por línea.
 
 ### `src/scripts/transformar_tc.py` (nuevo, 670 líneas; subcomandos `exec`, `clasificar`, `pre`, `resultado`, `limpiar`, `codificacion`, `cierre`)
 Ajustes hechos para convivir con el formato de C:

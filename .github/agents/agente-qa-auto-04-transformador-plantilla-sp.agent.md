@@ -85,7 +85,37 @@ python -X utf8 src/scripts/transformar_tc.py cierre --documento "{documento}"
 Remove-Item _candidatos_validados.json -ErrorAction SilentlyContinue
 ```
 
-Informar: estado general, ruta del entregable con su SHA-256, cuántos casos pasaron, no pasaron o quedaron sin ejecutar, y la confirmación de limpieza. Después, **como última parte del mensaje**, copiar literal la **tarjeta de cierre** que imprimió `correr_agente_04.py` (la arma el script con `cierre_agente_04.py`; el agente no la reescribe). Si un caso quedó con `RETURN error_hijo` sin resolver, listarlo con su mensaje de `cobis..cl_errores` y la causa identificada.
+Responder con este bloque de cierre, y **como última parte del mensaje** copiar literal la **tarjeta de cierre** que imprimió `correr_agente_04.py` (la arma el script con `cierre_agente_04.py`; el agente no la reescribe). La tarjeta es la ayuda visual de cierre y se conserva.
+
+1. **Estado general:** `COMPLETADO`, `COMPLETADO_CON_AJUSTES` (hubo `Ajuste:` o casos resueltos por el bucle) o `BLOQUEADO` (el flujo se detuvo: sin conexión, mapa en borrador, documento que no valida, SP instalado distinto del archivo).
+2. **Ruta real del entregable** y su SHA-256.
+3. **Resumen de ejecución:** casos totales y, con el resumen de `transformar_tc.py cierre`, cuántos terminan en `RETURN <código>`, `Msg`, `RETURN error_hijo` y `No ejecutado — supuesto_controlado`; casos pasados, no pasados y no corridos según la tarjeta.
+4. **Cierre del bucle del paso 5**, con tres viñetas (formato H-110):
+   - *Resueltos:* casos resueltos por el bucle, con su retorno.
+   - *Supuestos mantenidos:* casos con su razón y la evidencia de cada iteración (no se ofrece iterar otra vez: el bucle ya se ejecutó).
+   - *Ajuste adicional:* otro ajuste que este mismo agente pueda ejecutar.
+   Si quedan casos con `RETURN error_hijo` sin resolver, listar cada uno con su mensaje de `cobis..cl_errores` y la causa identificada.
+5. **Confirmación de limpieza** de temporales (`_diag_*.py`, `_exec_*.py`, `_candidatos_validados.json`).
+
+## Manejo de errores
+
+- **Error de conexión a la base:** reportar el mensaje exacto (`comprobar_entorno.py` dice qué falta) y terminar `BLOQUEADO`. No generar un documento con datos inventados ni reutilizar el de una corrida anterior.
+- **Sin datos para el tipo requerido por un caso** (0 filas): el caso queda como `No ejecutado — supuesto_controlado: sin datos de tipo <tipo> en la base actual`, con la evidencia de las consultas.
+- **Falla parcial del diagnóstico:** continuar con los datos disponibles y marcar como supuesto solo los casos cuyos datos fallaron.
+- **Consolidado mal estructurado:** reportar la sección que no se pudo leer antes de seguir.
+- **Corrida detenida por el ejecutor** ("la base puede no estar como antes"): no ejecutar nada más y avisar que hay que revisar la restitución.
+
+## Validaciones de cierre (obligatorias)
+
+No finalizar si falla alguna:
+
+1. `validate_qa_manual.py` del documento da PASS (lo corre `correr_agente_04.py`; ver `validación del documento` en la tarjeta).
+2. Todos los casos numerados `TCnn` en secuencia global, con las secciones del documento completas y separadores `---`.
+3. Cada caso ejecutable tiene su resultado observado, o está marcado `No ejecutado — supuesto_controlado: <razón>`.
+4. Ningún caso contiene `RETURN @w_return`.
+5. `transformar_tc.py cierre` termina sin `problemas` (cubre el marcador anterior, codificación, `NULL OUTPUT` y el validador).
+6. No quedan scripts temporales (`_diag_*.py`, `_exec_*.py`) en `src/`.
+7. El `**Resultado esperado:**` de cada caso es el que traía el documento; solo se agregó `**Observado (agente 04):**`.
 
 ## PROHIBIDO
 
