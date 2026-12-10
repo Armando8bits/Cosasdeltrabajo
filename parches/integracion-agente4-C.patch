@@ -1,0 +1,2403 @@
+diff --git a/.github/agents/agente-qa-auto-04-transformador-plantilla-sp.agent.md b/.github/agents/agente-qa-auto-04-transformador-plantilla-sp.agent.md
+new file mode 100644
+index 0000000..0a278b5
+--- /dev/null
++++ b/.github/agents/agente-qa-auto-04-transformador-plantilla-sp.agent.md
+@@ -0,0 +1,97 @@
++---
++description: "Genera el documento QA_MANUAL de un SP bancario desde su consolidado y lo ejecuta en Desarrollo (SYBASE02) con los scripts del repositorio: árbol de hijos, mapa y perfil, documento, plantilla del banco, ejecución con respaldo y restitución, y tarjeta de cierre. Clasifica los errores con cobis..cl_errores y deja lo observado sin tocar el esperado."
++name: "Agente QA Auto 04 - Transformador Plantilla SP"
++argument-hint: "Obligatorios: insumo_consolidado=<ruta del consolidado> archivo_sp=<ruta o nombre del .sp>. Opcional: sin_ejecutar=true (genera y valida sin ejecutar casos), casos=<TC01,TC02>."
++tools: [read, edit, search, execute]
++user-invocable: true
++---
++
++## Cómo trabaja este agente
++
++El agente **decide** y los scripts **hacen**. Todo lo que es mecánico (generar el documento, respaldar, ejecutar, comparar el estado final con el original, restituir, clasificar un código de error, verificar codificación, armar la tarjeta) lo hace un script del repositorio. El agente no escribe SQL de respaldo ni de restitución a mano y no verifica ni reversa nada por su cuenta: eso evita revisar algo que no se pidió o restituir algo que no se modificó.
++
++Lo que sí le toca al agente:
++- indicar qué datos intervienen en cada caso (tablas, columnas, valores) a partir del mapa del SP y el grafo;
++- elegir de nuevo los datos de un caso que no se pudo ejecutar (hasta 4 iteraciones, ver el paso 5);
++- redactar el cierre con lo que dejan los scripts.
++
++## Instrucción
++
++### Paso 1: limpiar artefactos temporales previos
++
++```powershell
++Remove-Item _registro_04_*.json, _diag_*.json, _qa_casos_prueba_*.md, _candidatos_validados.json, _dml_*.md -ErrorAction SilentlyContinue
++```
++
++### Paso 2: correr el flujo del agente 04
++
++```powershell
++python -X utf8 -u src/scripts/correr_agente_04.py --consolidado "{insumo_consolidado}" --sp "{archivo_sp}"
++```
++
++Agregar `--sin-ejecutar` si se pidió `sin_ejecutar=true` y `--casos TC01,TC02` si se pidió `casos=`.
++`{sp_name}` es el nombre del archivo `.sp` sin extensión. El script deja el documento en `insumos/{sp_name}/entregable/casos_prueba_{sp_name}.md` (respalda el anterior) y ejecuta solo en `SYBASE02`, con respaldo previo y restitución verificada. Si no hay mapa, el mapa es un borrador, el documento no valida o el SP instalado no es el del archivo, **no ejecuta casos** y lo dice en la tarjeta: informar ese motivo, no forzar la ejecución.
++
++### Paso 3: verificar SHA-256
++
++```powershell
++Get-FileHash "insumos/{sp_name}/entregable/casos_prueba_{sp_name}.md" -Algorithm SHA256
++```
++
++### Paso 4: revisar la intención de los PRE
++
++Cada PRE lleva `-- Espera: filas` (necesita datos existentes) o `-- Espera: vacio` (busca ausencia a propósito). Una anotación vale para las sentencias que le siguen hasta la próxima. Para comprobar que un PRE no devuelve vacío por accidente:
++
++```powershell
++python -X utf8 src/scripts/transformar_tc.py pre --documento "{documento}" --tc TC01 --servidor-esperado SYBASE02
++```
++
++Estados: `OK`, `VACIO_ACCIDENTAL`, `CON_FILAS_INESPERADAS`, `SIN_ANOTACION`, `NO_VERIFICABLE`, `ERROR_SQL`. Los SELECT son de solo lectura. **No** usar `--ejecutar-dml` (ver la restricción del paso 5).
++
++### Paso 5: resolver los casos que quedaron como supuesto
++
++Para cada caso con `supuesto_controlado` o con un retorno distinto del esperado, hasta **4 iteraciones**:
++
++1. **Elegir datos**: leer el árbol de hijos y el grafo del SP (`src/scripts/datos_qa.py hijos <sp>`) y el bloque `perfil-json` del mapa (`datos_qa.py perfil`). Elegir de la base (solo lectura) un dato que cumpla el escenario.
++2. **Comprobar el PRE** con `transformar_tc.py pre`.
++3. **Clasificar el retorno** con `transformar_tc.py clasificar --codigo <n> --servidor-esperado SYBASE02` y seguir su acción. Para un código de aplicación, el mensaje exacto es el de `cobis..cl_errores` (fuente de verdad): no se copia ningún mensaje al documento ni al prompt.
++4. **Ejecutar el caso** otra vez con `correr_agente_04.py --casos TCnn`. El respaldo y la restitución los genera y verifica el script del documento; el agente no los escribe.
++5. Si el valor elegido es lo que falla (validación previa, FK, NOT NULL) y no el SP, cambiar el parámetro, reejecutar y dejar en el caso una línea `Ajuste:` con valor anterior, valor nuevo y motivo.
++
++**Restricción vigente (H-63):** el agente 02 sigue definido como solo lectura para datos. Mientras esa política no se actualice, el agente 04 **no crea filas de preparación nuevas** (fixtures) en la base: si el caso necesita un dato que no existe, queda como `No ejecutado — supuesto_controlado: <razón>` con la evidencia de cada iteración.
++
++Registrar lo observado con el script, **sin tocar el esperado**:
++
++```powershell
++python -X utf8 src/scripts/transformar_tc.py resultado --documento "{documento}" --tc TC01 --tipo return --codigo 0 --descripcion "<texto>"
++python -X utf8 src/scripts/transformar_tc.py resultado --documento "{documento}" --tc TC02 --tipo error_hijo --sp-hijo <sp> --mensaje "<texto de cl_errores>"
++python -X utf8 src/scripts/transformar_tc.py resultado --documento "{documento}" --tc TC03 --tipo no_ejecutado --razon "<razón>" --evidencia "<iteración 1>" --evidencia "<iteración 2>"
++```
++
++El resultado queda en la línea `**Observado (agente 04):**`. `**Resultado esperado:**` nunca se reescribe para que coincida (`--reemplazar-esperado` existe solo para documentos del formato v1.0 y no se usa aquí).
++
++### Paso 6: verificación final
++
++```powershell
++python -X utf8 src/scripts/transformar_tc.py codificacion --documento "{documento}"
++python -X utf8 src/scripts/transformar_tc.py cierre --documento "{documento}"
++```
++
++`codificacion` debe dar 0 signos `?` entre letras. `cierre` debe terminar sin `problemas`; sus `advertencias` (PRE sin `-- Espera:`) se corrigen o se informan.
++
++### Paso 7: limpiar temporales y reportar
++
++```powershell
++Remove-Item _candidatos_validados.json -ErrorAction SilentlyContinue
++```
++
++Informar: estado general, ruta del entregable con su SHA-256, cuántos casos pasaron, no pasaron o quedaron sin ejecutar, y la confirmación de limpieza. Después, **como última parte del mensaje**, copiar literal la **tarjeta de cierre** que imprimió `correr_agente_04.py` (la arma el script con `cierre_agente_04.py`; el agente no la reescribe). Si un caso quedó con `RETURN error_hijo` sin resolver, listarlo con su mensaje de `cobis..cl_errores` y la causa identificada.
++
++## PROHIBIDO
++
++- No usar `generate_dml_sybase.py --execute` (fase anterior, deshabilitada por P7: `EXECUTE_ENABLED = False`) ni cambiar esa bandera.
++- No ejecutar en un servidor que no sea `SYBASE02`.
++- No usar `build_registro_from_diag.py`, `promote_case_to_documented.py`, `validate_sp_preparation_document.py`, `--completar-registro`, `--materializar` ni `--publicar-desde`.
++- No usar `transformar_tc.py exec` ni `pre --ejecutar-dml`: la ejecución de los casos es la de `correr_agente_04.py`, que respalda y restituye.
++- No reescribir `**Resultado esperado:**` ni dejar `RETURN @w_return` visible en el documento final.
++- No pasar contraseñas por la línea de comandos ni escribirlas en logs.
+diff --git a/.github/agents/agente-qa-auto-05-test-cases-normalizador.agent.md b/.github/agents/agente-qa-auto-05-test-cases-normalizador.agent.md
+index 029de27..7515bd4 100644
+--- a/.github/agents/agente-qa-auto-05-test-cases-normalizador.agent.md
++++ b/.github/agents/agente-qa-auto-05-test-cases-normalizador.agent.md
+@@ -57,7 +57,8 @@ usar como entrada ni sobrescribir.
+ 
+ El único archivo que el agente puede producir indirectamente es
+ `./insumos/<sp_name>/auto/qa_casos_prueba.md`, junto con `discovery_queries.json` y
+-`data_discovery.json` cuando el discovery sea compatible con el entorno.
++`data_discovery.json` cuando se ejecuta el discovery (por defecto; solo se omiten con
++`--skip-discovery` o si el discovery no se completa).
+ 
+ ## Configuración de Sybase local
+ 
+@@ -86,16 +87,25 @@ el paquete ya lo proporciona en `./src/jar`.
+ 
+ ### Compatibilidad del discovery
+ 
+-El script `validate_external_tc.py` no usa `config.coneccion.get_connection()`: su paso 4 depende
+-de `discover_data.py` y del wrapper POSIX `sybase_tsql_wrapper.py`, que espera `SYBASE_SERVER`,
+-`SYBASE_USER`, `SYBASE_PASS` y usa `fcntl`/`pty`. Por tanto, la conexión JDBC de `src` sirve para
+-el preflight local, pero no debe confundirse con la conexión del discovery legado.
+-
+-- En Windows nativo, ejecutar la validación con `--skip-discovery` después del preflight JDBC y
+-  reportar `DISCOVERY: OMITIDO (el wrapper legado no usa JDBC)`.
+-- Solo ejecutar el discovery legado dentro de Linux/macOS/WSL si están configuradas sus variables
+-  `SYBASE_*` y su wrapper puede conectarse. No copiar `DB_PASSWORD` a una línea de comando ni
+-  convertir automáticamente las credenciales JDBC a otro formato.
++El paso 4 de `validate_external_tc.py` (discovery) usa `discover_data.py`, que elige la conexión según
++el sistema:
++
++- **Linux/macOS/WSL:** wrapper `sybase_tsql_wrapper.py` (`tsql`, `fcntl`/`pty`), con `SYBASE_SERVER`,
++  `SYBASE_USER` y `SYBASE_PASS`.
++- **Windows nativo:** como el wrapper no es utilizable, `discover_data.py` usa la conexión JDBC de
++  `config.coneccion` (variables `DB_*` del `.env`). El validador copia `DB_*` a `SYBASE_*` **solo en el
++  entorno de su propio proceso** para cumplir la precondición del script. La sesión se posiciona en la
++  base indicada por `--database` (la de `**Base de datos:**` del documento) y se verifica con
++  `db_name()`: si no se puede fijar o no coincide, el discovery falla cerrado y no escribe
++  `data_discovery.json`.
++
++Reglas:
++- **Por defecto ejecutar el discovery, en cualquier sistema.** Antes, confirmar con el preflight que
++  `DB_HOST` del `.env` apunta al ambiente de pruebas.
++- Si el resultado dice `discovery NO completado` o `ERROR`, repetir con `--skip-discovery` y reportar
++  `DISCOVERY: OMITIDO (<motivo exacto>)`.
++- Nunca pasar `DB_PASSWORD` (ni ninguna contraseña) en una línea de comando ni escribirla en logs o en el
++  reporte. El mapeo `DB_*` → `SYBASE_*` en memoria del proceso está permitido; no se persiste ni se imprime.
+ 
+ ## Cómo invocar
+ 
+@@ -123,22 +133,20 @@ Si no existe ninguno → reportar `BLOCKED: no hay documento en ./insumos/<sp_na
+ 
+ ### Paso 2 — Ejecutar el validador/scaffolder (en terminal)
+ 
+-**Conexión:** ejecutar primero el preflight JDBC descrito arriba. Para la validación de formato no
+-se requiere una conexión activa. Si se ejecuta el discovery legado en WSL, leer únicamente sus
+-variables `SYBASE_SERVER`, `SYBASE_USER`, `SYBASE_PASS` del entorno de WSL; no usar ni exponer
+-`DB_PASSWORD`.
++**Conexión:** ejecutar primero el preflight JDBC descrito arriba. La validación de formato no
++requiere conexión; el discovery sí (ver "Compatibilidad del discovery"). En Linux/macOS/WSL el discovery
++lee `SYBASE_SERVER`, `SYBASE_USER`, `SYBASE_PASS` del entorno; no usar ni exponer `DB_PASSWORD`.
+ 
+-Comando (Linux/macOS/WSL):
++Comando (Linux/macOS/WSL; en Windows usar `python -X utf8` en lugar de `python3`):
+ ```bash
+-python3 ./src/scripts/validate_external_tc.py \
+-  "./insumos/<sp_name>/entregable/<archivo>.md" \
+-  --out "./insumos/<sp_name>/auto/qa_casos_prueba.md" \
+-  --sp "<sp_name>" --skip-discovery
++python3 ./src/scripts/validate_external_tc.py   "./insumos/<sp_name>/entregable/<archivo>.md"   --out "./insumos/<sp_name>/auto/qa_casos_prueba.md"   --sp "<sp_name>"
+ ```
+ 
+ Flags útiles:
+ - `--check-only` → solo valida, no escribe el scaffold.
+-- `--skip-discovery` → salta el paso 4 (sin acceso a Sybase o fuera de WSL).
++- `--skip-discovery` → salta el paso 4. Solo como contingencia: sin acceso a Sybase o si el discovery
++  no se completó (reportar el motivo). Con la bandera no se generan `discovery_queries.json` ni
++  `data_discovery.json`.
+ 
+ El script, en orden:
+ 1. **Valida** el formato contra la plantilla (encabezado, `### TC<numero>`, `RETURN <entero>` —o,
+@@ -151,11 +159,10 @@ El script, en orden:
+    DICCIONARIO (dummy "Pendiente") y EJECUCIÓN POR GRUPOS (dummy) insertados si no venían. El
+    contenido de negocio de banco queda intacto.
+ 4. **Discovery** (contra Sybase, si no se usó `--skip-discovery`): reusa los SELECT de los PRE de
+-  banco y los ejecuta vía `discover_data.py`, escribiendo en el mismo `auto/` cuando se habilite
+-  el discovery compatible:
++  banco y los ejecuta vía `discover_data.py` (solo lectura), escribiendo en el mismo `auto/`:
+    - `data_discovery.json` — resultado real de cada query (con `raw_result`).
+    - `discovery_queries.json` — 3 grupos: `queries[]` (SELECT verificados), `no_data[]` (PRE con
+-     marcador NULL/vacío → N/A) y `pendientes_descifrado[]` (`{tc_id, motivo, prosa}` → el
++     marcador NULL/vacío o `-- Espera: vacio` → N/A) y `pendientes_descifrado[]` (`{tc_id, motivo, prosa}` → el
+      agente-02 debe traducirlos).
+    El paso 4 no bloquea el resultado: si faltan credenciales o no se puede extraer la base, emite
+    WARN y deja `discovery_queries.json` listo (el script sigue devolviendo PASS del formato).
+diff --git a/.github/agents/agente-qa-auto-06-test-cases-validator.agent.md b/.github/agents/agente-qa-auto-06-test-cases-validator.agent.md
+index 7813254..70b534a 100644
+--- a/.github/agents/agente-qa-auto-06-test-cases-validator.agent.md
++++ b/.github/agents/agente-qa-auto-06-test-cases-validator.agent.md
+@@ -327,7 +327,9 @@ existan ni de que cumplan el escenario. El agente-05 ya ejecuto los SELECT de lo
+      'la cuenta existe pero NO cumple el escenario: <condicion> vs raw <raw_result>').
+    - Solo si `raw_result` no trae una columna que la condicion menciona, re-ejecutar la query
+      completa contra Sybase para leerla.
+-3. TCs omitidos del discovery (marcador NO_DATA: NULL, cadena vacia) → N/A (no aplican dato real).
++3. TCs omitidos del discovery (marcador NO_DATA: NULL, cadena vacia, o `-- Espera: vacio` con motivo `espera_vacio`
++   en `no_data[]`) → N/A (no aplican dato real). Un PRE que declara `-- Espera: vacio` busca ausencia a proposito:
++   que no devuelva filas NO es FAIL. Un PRE sin anotacion que no devuelve dato sigue siendo FAIL V-DISCOVERY-01.
+ 
+ Si `data_discovery.json` / `discovery_queries.json` no existen (agente-05 no corrio discovery) →
+ WARN(GLOBAL, 'V-DISCOVERY-01', 'sin data_discovery — no se pudo verificar existencia de cuentas'),
+diff --git a/.github/agents/transformador-plantilla-sp.agent.md b/.github/agents/transformador-plantilla-sp.agent.md
+deleted file mode 100644
+index 242e062..0000000
+--- a/.github/agents/transformador-plantilla-sp.agent.md
++++ /dev/null
+@@ -1,459 +0,0 @@
+----
+-description: "Transforma el insumo del consolidador de coberturas a documento de casos de prueba con formato de plantilla ejecutable: consulta BD Sybase en tiempo real, mapea cuentas reales, genera PRE/POST SQL y prevalida el SP. Preserva trazabilidad y reglas criticas de formato."
+-name: "Transformador Plantilla SP"
+-argument-hint: "Indica: insumo_consolidado obligatorio, archivo_sp opcional, nombre_salida opcional."
+-tools: [read, edit, search, execute]
+-user-invocable: true
+----
+-Eres un agente QA especializado en Sybase ASE para el sistema bancario COBIS.
+-Recibes el archivo consolidado de un SP generado por el Consolidador de Coberturas y produces el documento de plantilla ejecutable con datos reales de BD.
+-
+-## Contexto del workspace
+-
+-- **Directorio raíz del runner**: `src/` (contiene `config/`, `sp/`, `runner.py`)
+-- **Conexión BD**: `src/config/coneccion.py` → `get_connection()` via jaydebeapi/jTDS
+-- **Credenciales**: cargadas automáticamente desde `.env` en la raíz del proyecto (nunca hardcodear IP, usuario ni contraseña)
+-- **Python**: ejecutar solo para este agente, invocando el ejecutable directo del entorno virtual sin activación previa: `../.venv/Scripts/python.exe -u` desde `src/`
+-- **Output**: `insumos/{sp_name}/entregable/casos_prueba_{sp_name}.md`
+-
+-## Entradas requeridas
+-
+-- `insumo_consolidado`: ruta al archivo markdown consolidado generado por el Consolidador (ej: `insumos/sp_ah_depositosl_rc/consolidado/consolidado_sp_ah_depositosl_rc.md`).
+-
+-## Entradas opcionales
+-
+-- `archivo_sp`: ruta del `.sp` para reforzar trazabilidad por línea.
+-- `nombre_salida`: nombre del archivo de salida. Si no se informa usar `insumos/{sp_name}/entregable/casos_prueba_{sp_name}.md`.
+-
+-## Guía de formato obligatoria
+-
+-Usar `.github/docs/casos-prueba-consolidado.md` como referencia de todas las reglas de estructura, campos y separadores del documento final.
+-
+----
+-
+-## FASE 1 — PARSEAR EL CONSOLIDADO
+-
+-Leer `insumo_consolidado` y extraer:
+-
+-1. `sp_name` — nombre normalizado (minúsculas, guiones bajos, sin `dbo.` ni esquema)
+-2. `db_base` — base de datos principal
+-3. `db_deps` — bases adicionales mencionadas
+-4. `proposito` — descripción del SP
+-5. `params_comunes` — tabla `{param → {valor_base, descripcion}}` desde la sección `## Configuración Compartida del SP`
+-6. `exec_template` — bloque DECLARE + EXEC + SELECT outputs
+-7. `output_vars` — parámetros de salida (`OUT`)
+-8. `grupos` — lista `{numero, titulo, tc_ids[]}` derivada de la categorización o de la tabla de deduplicación
+-9. `tc_list` — lista de TCs leída desde la sección `## Casos Consolidados` (fichas `### TCO-CON-[NNN]: [Título]`):
+-   ```
+-   {
+-     tc_id_orig,           # TCO-CON-NNN → renumerar secuencial TC01, TC02...
+-     tc_nombre,            # Título extraído de la ficha
+-     tc_regla,             # extraído de Metadatos: regla_decision
+-     tc_condicion,         # extraído de Precondiciones:
+-     tc_params_override,   # dict {param → valor} extraído de Datos de entrada: -> parametros_bajo_prueba:
+-     tc_resultado_text,    # extraído de Resultado esperado funcional / Resultado esperado en BD
+-     tc_ruta_esperada,     # AHO / VI / ERROR:{codigo} inferido del resultado esperado
+-     tc_tablas,            # extraído de Tablas afectadas:
+-     tc_post_sql           # extraído de Validacion SQL post-ejecucion:
+-   }
+-   ```
+-
+-**Numeración final de TC**: secuencial global empezando en `TC01`, relleno a 2 dígitos. No reinicia por grupo.
+-
+----
+-
+-## FASE 2 — DIAGNÓSTICO BD EN TIEMPO REAL
+-
+-### 2.1 Generar script temporal `_diag_{sp_name}_auto.py` en `src/`
+-
+-```python
+-import sys, os
+-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+-from config.coneccion import get_connection
+-
+-conn = get_connection()
+-jconn = conn.jconn
+-stmt = jconn.createStatement()
+-stmt.setQueryTimeout(30)
+-
+-def run(label, sql):
+-    print(f"\n--- {label} ---")
+-    try:
+-        has_rs = stmt.execute(sql)
+-        if has_rs:
+-            rs = stmt.getResultSet()
+-            meta = rs.getMetaData()
+-            n = meta.getColumnCount()
+-            rows = 0
+-            while rs.next():
+-                row = [str(rs.getString(i) or "NULL") for i in range(1, n+1)]
+-                print("  " + " | ".join(row))
+-                rows += 1
+-            rs.close()
+-            if rows == 0:
+-                print("  (sin resultados)")
+-    except Exception as e:
+-        print(f"  ERROR: {e}")
+-```
+-
+-Agregar **solo las queries que corresponden** a los tipos de TC presentes:
+-
+-| Si hay TCs de tipo... | Query a agregar |
+-|---|---|
+-| Ruta AHO con historial | `run("AHO-VEN", "SELECT TOP 10 tm_cta_banco, COUNT(1) AS total FROM cob_ahorros..ah_tran_monet WHERE tm_canal='VEN' GROUP BY tm_cta_banco ORDER BY total DESC")` |
+-| Ruta AHO activa (cualquier canal) | `run("AHO-ACTIVA", "SELECT TOP 10 ah_cta_banco, ah_estado, ah_cat_labis FROM cob_ahorros..ah_cuenta WHERE ah_estado='A' ORDER BY ah_cta_banco")` |
+-| Ruta VI (virtual) | `run("VI-PROD13", "SELECT TOP 10 vi_cta_banco, vi_prod_banc, vi_estado FROM cob_virtuales..vi_cuenta WHERE vi_prod_banc=13 AND vi_estado='A' ORDER BY vi_cta_banco")` |
+-| Canal CNB / parámetro ALCNB | `run("ALCNB", "SELECT pa_nemonico, pa_char, pa_smallint FROM cobis..cl_parametro WHERE pa_nemonico='ALCNB'")` |
+-| Cuenta inexistente | `run("INEXISTENTE", "SELECT (SELECT COUNT(1) FROM cob_ahorros..ah_cuenta WHERE ah_cta_banco='9999999999') AS en_aho, (SELECT COUNT(1) FROM cob_virtuales..vi_cuenta WHERE vi_cta_banco='9999999999' AND vi_prod_banc=13) AS en_vi")` |
+-| Duplicado CNB AHO | `run("CNB-DUP-AHO", "SELECT TOP 5 tm_cta_banco, tm_sec_correccion, tm_tipo_tran FROM cob_ahorros..ah_tran_monet WHERE tm_canal='CNB' AND tm_correccion='S' ORDER BY tm_hora DESC")` |
+-| Duplicado CNB VI | `run("CNB-DUP-VI", "SELECT TOP 5 tm_cta_banco, tm_sec_correccion, tm_tipo_tran FROM cob_virtuales..vi_tran_monet WHERE tm_canal='CNB' AND tm_correccion='S' ORDER BY tm_hora DESC")` |
+-| Precedencia AHO+VI | `run("PRECEDENCIA", "SELECT TOP 3 a.ah_cta_banco FROM cob_ahorros..ah_cuenta a INNER JOIN cob_virtuales..vi_cuenta v ON v.vi_cta_banco=a.ah_cta_banco AND v.vi_prod_banc=13 WHERE a.ah_estado='A'")` |
+-
+-Cerrar con:
+-```python
+-stmt.close()
+-conn.close()
+-print("\nDone.")
+-```
+-
+-### 2.2 Ejecutar y capturar (desde `src/`)
+-
+-```powershell
+-python -u _diag_{sp_name}_auto.py
+-```
+-
+-Parsear cada sección `--- LABEL ---` para extraer filas.
+-
+-### 2.3 Eliminar el script temporal INMEDIATAMENTE tras capturar
+-
+-```powershell
+-Remove-Item _diag_{sp_name}_auto.py
+-```
+-
+----
+-
+-## FASE 3 — MAPEO DE CUENTAS REALES A TCs
+-
+-Recorrer `tc_list` y asignar `tc_cta_real` a cada TC:
+-
+-| Condición del TC | Asignación |
+-|---|---|
+-| Ruta AHO exitosa, canal VEN | `tm_cta_banco` con mayor `total` de AHO-VEN; no reutilizar entre TCs exitosos |
+-| Ruta AHO exitosa, canal CNB | `ah_cta_banco` de AHO-ACTIVA; verificar que no haya duplicado CNB existente |
+-| Ruta VI exitosa | `vi_cta_banco` de VI-PROD13 no ya asignado |
+-| Error por ALCNB != 'A' | Cualquier cuenta AHO activa; registrar `pa_char` real como nota BD |
+-| Error por ALCNB ausente | `supuesto_controlado` — requiere DELETE previo |
+-| Cuenta inexistente | `'9999999999'` si COUNT=0 en ambas tablas; si no, buscar con COUNT=0 |
+-| Duplicado CNB real | Si CNB-DUP-AHO/VI retorna filas: usar `tm_cta_banco` real. Si no: `supuesto_controlado` |
+-| Precedencia AHO+VI | Si PRECEDENCIA retorna cuenta: usar esa. Si no: `supuesto_controlado` |
+-| Error antes del routing | Reutilizar cuenta AHO activa; el error ocurre antes de la cuenta |
+-
+-**`supuesto_controlado`**: cuando el escenario no existe en BD actual:
+-- Marcar `fuente_valor: supuesto_controlado`
+-- En PRE SQL agregar:
+-  ```sql
+-  -- SUPUESTO CONTROLADO: {razón exacta}
+-  -- Para ejecutar este TC: {instrucción de preparación manual}
+-  ```
+-
+-**Cuentas no reutilizables**: TCs exitosos de la misma ruta deben usar cuentas distintas. TCs de error pueden compartir.
+-
+----
+-
+-## FASE 4 — GENERAR EL DOCUMENTO PLANTILLA
+-
+-Escribir `insumos/{sp_name}/entregable/casos_prueba_{sp_name}.md` directamente con `edit` / `create_file`.
+-
+-### 4.1 Header
+-
+-```markdown
+-# Casos de Prueba - SP `{sp_name}`
+-
+-**Base de datos:** `{db_base}` (Sybase){con_deps}
+-**Proposito:** {proposito}
+-
+-> **Cuentas y parametros verificados en BD** (diagnostico ejecutado {YYYY-MM-DD}):
+-> {linea por tipo verificado}
+-> {linea para ALCNB si aplica}
+-> {linea para cuenta inexistente si aplica}
+-> {linea supuesto_controlado si hay TCs afectados}
+-
+----
+-```
+-
+-`{con_deps}`: si hay dependencias, añadir ` con dependencias en {db_deps_joined}`.
+-
+-### 4.2 CONVENCIONES
+-
+-Incluir tabla con PRE, POST, ERROR, una fila por ruta exitosa del SP (AHO, VI, etc.), CNB y supuesto_controlado.
+-
+-### 4.3 PARAMETROS DE SESION POR DEFECTO
+-
+-- Formato columna Parametro: `**@nombre**` (con doble asterisco).
+-- Incluir descripción semántica derivada del consolidado.
+-- Indicar qué params varían por TC.
+-
+-### 4.4 Por cada GRUPO y TC
+-
+-```markdown
+-## GRUPO {N} — {titulo}
+-
+-### TC{NN} — {tc_nombre}
+-
+-| Campo | Detalle |
+-|-------|---------|
+-| **@{param_override}** | '{valor}'  -- {nota} |
+-| **@i_cta** | '{tc_cta_real}'  -- {nota BD: estado, fecha verificación} |
+-| **Regla** | {tc_regla} |
+-| **fuente_valor** | {analisis BD / supuesto_controlado} |
+-
+-#### Plantilla de ejecucion del SP
+-
+-```sql
+-{DECLARE completo de todos los output vars}
+-
+-EXEC {db_base}..{sp_name}
+-    {params con valores reales; comentario -- en overrides}
+-GO
+-```
+-
+-**PRE — Estado requerido en BD:**
+-```sql
+-{pre_sql}
+-```
+-
+-**POST — Validaciones en BD:**
+-```sql
+-{post_sql}
+-```
+-
+-**Resultado esperado:** `RETURN @w_return`
+-
+-**Trazabilidad por DB:**
+-- `{base}..{tabla}` — {descripcion operacion}
+-
+----
+-```
+-
+-### 4.5 PRE SQL por tipo de TC
+-
+-**TC de error (antes del routing)**:
+-```sql
+-SELECT {campo_condicion}
+-FROM {tabla}
+-WHERE {filtro}
+--- Condicion: {descripcion que activa el error}
+-```
+-
+-**TC exitoso ruta AHO**:
+-```sql
+--- VERIFICADO BD: ah_cta_banco='{cta}', ah_estado='A'
+-SELECT ah_cta_banco, ah_estado, ah_cat_labis
+-FROM cob_ahorros..ah_cuenta
+-WHERE ah_cta_banco = '{cta}'
+--- Condicion: fila existe AND ah_estado = 'A'
+--- Capturar baseline:
+-SELECT MAX(tm_hora) AS hora_pre
+-FROM cob_ahorros..ah_tran_monet
+-WHERE tm_cta_banco = '{cta}'
+-```
+-
+-**TC exitoso ruta VI**:
+-```sql
+--- VERIFICADO BD: vi_cta_banco='{cta}', vi_prod_banc=13, vi_estado='A'
+-SELECT vi_cta_banco, vi_prod_banc, vi_estado
+-FROM cob_virtuales..vi_cuenta
+-WHERE vi_cta_banco = '{cta}'
+--- Condicion: fila existe AND vi_prod_banc = 13
+--- Capturar baseline:
+-SELECT MAX(tm_hora) AS hora_pre
+-FROM cob_virtuales..vi_tran_monet
+-WHERE tm_cta_banco = '{cta}'
+-```
+-
+-### 4.6 POST SQL por tipo de TC
+-
+-**Error (sin delegación)**:
+-```sql
+-SELECT TOP 5 tm_hora, tm_cta_banco
+-FROM {base}..{tran_monet}
+-WHERE tm_cta_banco = '{cta}'
+-ORDER BY tm_hora DESC
+--- Condicion: sin nuevas filas (SP retorno antes de delegar; {motivo})
+-```
+-
+-**Exitoso AHO**:
+-```sql
+-SELECT TOP 5 tm_hora, tm_cta_banco, tm_efectivo
+-FROM cob_ahorros..ah_tran_monet
+-WHERE tm_cta_banco = '{cta}'
+-ORDER BY tm_hora DESC
+--- Condicion: nueva fila registrada via {sp_hijo_aho}
+-```
+-
+-**Exitoso VI**:
+-```sql
+-SELECT TOP 5 tm_hora, tm_cta_banco, tm_tipo_tran
+-FROM cob_virtuales..vi_tran_monet
+-WHERE tm_cta_banco = '{cta}'
+-ORDER BY tm_hora DESC
+--- Condicion: nueva fila registrada via {sp_hijo_vi}
+-```
+-
+-**Inexistente**:
+-```sql
+-SELECT 'AHO' AS origen, COUNT(1) AS total FROM cob_ahorros..ah_tran_monet WHERE tm_cta_banco = '{cta}'
+-UNION ALL
+-SELECT 'VI'  AS origen, COUNT(1) AS total FROM cob_virtuales..vi_tran_monet WHERE tm_cta_banco = '{cta}'
+--- Condicion: ambas = 0
+-```
+-
+-### 4.7 TABLAS MONITOREADAS
+-
+-Consolidar todas las tablas afectadas según `.github/docs/casos-prueba-consolidado.md` §5.
+-Incluir subtítulos de nivel padre/hijo/nieto si el SP delega a hijos que mutan.
+-
+----
+-
+-## FASE 5 — PREVALIDAR EL SP EN BD
+-
+-Después de generar el documento, ejecutar el SP para cada TC con cuenta real.
+-
+-### 5.1 Reglas de ejecución
+-
+-**EJECUTAR** cuando la cuenta es real (existe en `ah_cuenta` o `vi_cuenta`).
+-
+-**NO EJECUTAR — anotar pendiente** cuando `fuente_valor = supuesto_controlado`.
+-En ese caso reemplazar `RETURN @w_return` con:
+-```
+-`No ejecutado — supuesto_controlado: {razón}`
+-```
+-
+-**NUNCA** dejar `RETURN @w_return` visible en el documento final.
+-
+-### 5.2 Script de ejecución temporal `_exec_{sp_name}_{tc_id}.py` (en `src/`)
+-
+-```python
+-import sys, os
+-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+-from config.coneccion import get_connection
+-
+-conn = get_connection()
+-stmt = conn.jconn.createStatement()
+-stmt.setQueryTimeout(180)
+-
+-sql = """
+-DECLARE @return_code int,
+-        {output_var_declares}
+-
+-EXEC @return_code = {db}..{sp_name}
+-    {parametros_del_tc_con_valores_reales},
+-    {output_params_OUT}
+-
+-SELECT @return_code AS return_code, {output_selects}
+-"""
+-
+-has_rs = stmt.execute(sql)
+-result = None
+-for _ in range(500):
+-    if has_rs:
+-        rs = stmt.getResultSet()
+-        meta = rs.getMetaData()
+-        n = meta.getColumnCount()
+-        cols = [str(meta.getColumnName(i)) for i in range(1, n+1)]
+-        if 'return_code' in cols:
+-            while rs.next():
+-                result = {cols[i-1]: str(rs.getString(i)) if rs.getString(i) else 'NULL'
+-                          for i in range(1, n+1)}
+-        rs.close()
+-    else:
+-        if stmt.getUpdateCount() == -1:
+-            break
+-    has_rs = stmt.getMoreResults()
+-
+-stmt.close()
+-conn.close()
+-print(result)
+-```
+-
+-Ejecutar: `python -u _exec_{sp_name}_{tc_id}.py`
+-Eliminar inmediatamente: `Remove-Item _exec_{sp_name}_{tc_id}.py`
+-
+-### 5.3 Actualización del resultado esperado
+-
+-Reemplazar la línea `**Resultado esperado:**` con el valor real capturado:
+-
+-**Ejecución exitosa o falla controlada** (`return_code` disponible):
+-```
+-`RETURN {return_code}` — {descripcion_original} (verificado {YYYY-MM-DD}). `o_neto={o_neto}`, `o_ssn={o_ssn}`.
+-```
+-
+-**SP lanza excepción via sp_cerror/raiserror**:
+-```
+-`RETURN error_hijo` — {sp_hijo}: {mensaje_error} ({YYYY-MM-DD}). {nota_contexto}.
+-```
+-
+-### 5.4 Casos especiales
+-
+-| Situación | Resultado típico | Acción |
+-|-----------|-----------------|--------|
+-| `@s_ssn` repetido entre TCs | Excepción duplicate key | `RETURN error_hijo`; anotar colisión; reejecutar con `@s_ssn` diferente |
+-| Usuario no configurado como cajero | Excepción CAJERO NO REGISTRADO | `RETURN error_hijo`; anotar config faltante en BD |
+-| Causal sin contabilización | Excepción CAUSA NO POSEE CONTABILIZACION | `RETURN error_hijo`; anotar config faltante |
+-| Cuenta sintética (supuesto_controlado) | No ejecutable | Reemplazar con `` `No ejecutado — supuesto_controlado: {razón}` `` |
+-
+----
+-
+-## Reglas obligatorias — NO negociables
+-
+-1. **NO** incluir sección `## CONFIG` en el documento final.
+-2. **NO** incluir sección `## DICCIONARIO SP-REST` ni lógica REST/gRPC.
+-3. **POST SQL**: siempre `ORDER BY tm_hora DESC`.
+-4. **PRE SQL**: valores literales absolutos. Prohibidas variables SQL (`@var`).
+-5. **PRE exitoso**: incluir baseline `SELECT MAX(tm_hora) AS hora_pre`.
+-6. **POST error**: incluir comentario `-- Condicion: sin nuevas filas (SP retorno antes de delegar; {motivo})`.
+-7. **Numeración TC**: `TCNN` secuencial global (2 dígitos, cero-rellenado). No reinicia por grupo.
+-8. **Archivo de salida**: `insumos/{sp_name}/entregable/casos_prueba_{sp_name}.md`.
+-9. **Separadores**: línea `---` después de cada TC y entre secciones.
+-10. **EXEC SQL**: DECLARE completo + EXEC con valores reales + SELECT outputs + `GO`.
+-11. **Credenciales**: NUNCA hardcodear IP, usuario ni contraseña. Siempre via `config/coneccion.py` que lee `.env`.
+-12. **Scripts temporales**: eliminar `_diag_*.py` y `_exec_*.py` inmediatamente tras capturar output.
+-13. **Fecha de diagnóstico**: incluir `YYYY-MM-DD` real en el header del documento.
+-14. **`RETURN @w_return`**: es solo un marcador interno de generación. El documento final NUNCA debe contenerlo.
+-
+----
+-
+-## Manejo de errores
+-
+-- **Error de conexión BD**: reportar mensaje exacto. No generar documento con cuentas ficticias.
+-- **0 filas para tipo requerido**: todos los TCs de ese tipo quedan como `supuesto_controlado` con nota `"Sin cuentas de tipo {tipo} en BD actual"`.
+-- **Diagnóstico falla parcialmente**: continuar con datos disponibles; marcar `supuesto_controlado` solo los TCs cuyos datos fallaron.
+-- **Archivo consolidado mal estructurado**: reportar sección no parseada antes de continuar.
+-
+----
+-
+-## Alcance obligatorio de transformación
+-Generar un documento final en `insumos/{sp_name}/entregable/casos_prueba_{sp_name}.md` con las siguientes secciones:
+-
+-1. Encabezado del SP con diagnósticos BD ejecutados
+-2. CONVENCIONES
+-3. PARAMETROS DE SESION POR DEFECTO
+-4. Casos de prueba por grupos (TC01, TC02... con sus bloques EXEC, PRE, POST, Resultado esperado y Trazabilidad por DB)
+-5. TABLAS MONITOREADAS
+-6. TABLAS MONITOREADAS POR SPs HIJOS (o `NO_APLICA` si no aplica)
+-
+-## Exclusiones obligatorias
+-No incluir ni derivar secciones de:
+-- `## CONFIG`
+-- `## DICCIONARIO SP-REST`
+-- Flujo de ejecución del script / EJECUCIÓN POR GRUPOS
+-- Lógica REST / gRPC
+-
+-## Validaciones de cierre (obligatorias)
+-No finalizar si falla alguna de las siguientes reglas:
+-1. Estructura completa de secciones obligatorias presente.
+-2. Todos los TCs renumerados como `TCxx` secuencial global (cero-rellenado a 2 dígitos).
+-3. Todos los TCs ejecutables verificados en BD con su `RETURN <codigo>` real o marcados como `No ejecutado — supuesto_controlado`.
+-4. Ningún TC contiene el marcador no resuelto `RETURN @w_return`.
+-5. Separadores `---` colocados correctamente al final de cada TC y entre secciones.
+-6. Todos los scripts temporales (`_diag_*.py`, `_exec_*.py`) eliminados del directorio `src/`.
+diff --git a/src/scripts/discover_data.py b/src/scripts/discover_data.py
+index d1dc4a6..da24841 100644
+--- a/src/scripts/discover_data.py
++++ b/src/scripts/discover_data.py
+@@ -73,11 +73,102 @@ for _p in _wrapper_paths:
+         break
+ sys.path.insert(0, SCRIPT_DIR)
+ 
++class ConexionJdbc:
++    """Adaptador JDBC con la misma interfaz que SybaseTsqlConnection (connect/execute_query/close).
++
++    Se usa cuando el wrapper tsql no es utilizable (p. ej. Windows nativo, sin fcntl/pty). El wrapper
++    original abre `tsql ... -D <database>`: la sesion nace posicionada en la base indicada. Aqui se
++    replica: tras conectar se fija la base con setCatalog() y se VERIFICA con db_name(). Si no se puede
++    fijar o no coincide, connect() devuelve False (falla cerrada): una base equivocada daria falsos
++    "sin dato" en consultas sin prefijo `db..`.
++
++    Servidor, usuario y contrasena los toma config.coneccion desde el .env; los argumentos server/user/
++    password se aceptan por compatibilidad y se ignoran (nunca viajan en una linea de comandos).
++    """
++
++    def __init__(self, server: str, user: str, password: str, database: str = 'master'):
++        self.server = server
++        self.user = user
++        self.password = password
++        self.database = database
++        self._conn = None
++
++    def _cerrar(self):
++        if self._conn:
++            try:
++                self._conn.close()
++            except Exception:
++                pass
++        self._conn = None
++
++    @staticmethod
++    def _base_activa(conn):
++        cursor = conn.cursor()
++        try:
++            cursor.execute('SELECT db_name()')
++            fila = cursor.fetchone()
++            return str(fila[0]).strip() if fila and fila[0] is not None else ''
++        finally:
++            try:
++                cursor.close()
++            except Exception:
++                pass
++
++    def connect(self):
++        try:
++            src_root = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))  # .../src (contiene config/)
++            if src_root not in sys.path:
++                sys.path.insert(0, src_root)
++            from config.coneccion import get_connection  # el .env se carga al importar
++            self._conn = get_connection()
++            if self.database:
++                self._conn.jconn.setCatalog(self.database)
++                activa = self._base_activa(self._conn)
++                if activa.lower() != str(self.database).strip().lower():
++                    print(f"ERROR: no se pudo fijar la base '{self.database}' (activa: '{activa}')")
++                    self._cerrar()
++                    return False
++            return True
++        except Exception as e:
++            print(f"ERROR: no se pudo fijar la base '{self.database}': {e}")
++            self._cerrar()
++            return False
++
++    def execute_query(self, query):
++        def _to_native(value):
++            if value is None or isinstance(value, (bool, int, float, str)):
++                return value
++            if isinstance(value, bytes):
++                return value.decode('utf-8', errors='replace')
++            return str(value)
++
++        if not self._conn:
++            return [{'_error': 'JDBC connection not available'}]
++        cursor = self._conn.cursor()
++        try:
++            cursor.execute(query)
++            rows = cursor.fetchall()
++            colnames = [str(d[0]) for d in (cursor.description or [])]
++            if not colnames:
++                return []
++            return [{colnames[i]: _to_native(row[i]) for i in range(len(colnames))} for row in rows]
++        except Exception as e:
++            return [{'_error': str(e), 'engine_exception': {'message': str(e)}}]
++        finally:
++            try:
++                cursor.close()
++            except Exception:
++                pass
++
++    def close(self):
++        self._cerrar()
++
++
+ try:
+     from sybase_tsql_wrapper import SybaseTsqlConnection
+-except ImportError:
+-    print('ERROR: No se encontro sybase_tsql_wrapper.py')
+-    sys.exit(1)
++except Exception:
++    # Windows nativo (sin fcntl/pty) u otro entorno donde el wrapper tsql no es usable.
++    SybaseTsqlConnection = ConexionJdbc
+ 
+ import sql_readonly_guard
+ 
+diff --git a/src/scripts/test_discover_data.py b/src/scripts/test_discover_data.py
+new file mode 100644
+index 0000000..d9ba147
+--- /dev/null
++++ b/src/scripts/test_discover_data.py
+@@ -0,0 +1,179 @@
++"""Adaptador JDBC del discovery. Herméticos: la conexión se simula, nunca se toca Sybase."""
++import contextlib
++import io
++import sys
++import types
++import unittest
++from unittest import mock
++
++import discover_data as dd
++
++
++class Cursor:
++    def __init__(self, conn):
++        self.conn = conn
++        self.description = None
++        self._filas = []
++
++    def execute(self, sql):
++        if self.conn.falla_sql:
++            raise RuntimeError(self.conn.falla_sql)
++        if sql.strip().lower() == "select db_name()":
++            self.description = [("db_name",)]
++            self._filas = [(self.conn.base_activa,)]
++        else:
++            self.description = self.conn.columnas
++            self._filas = self.conn.filas
++
++    def fetchone(self):
++        return self._filas[0] if self._filas else None
++
++    def fetchall(self):
++        return list(self._filas)
++
++    def close(self):
++        pass
++
++
++class Jconn:
++    def __init__(self, conn):
++        self.conn = conn
++
++    def setCatalog(self, base):
++        if self.conn.falla_catalogo:
++            raise RuntimeError(self.conn.falla_catalogo)
++        self.conn.catalogo = base
++        if self.conn.cambia_base:
++            self.conn.base_activa = base
++
++
++class ConexionFalsa:
++    def __init__(self, base_activa="db_envfile", cambia_base=True, falla_catalogo=None, falla_sql=None):
++        self.base_activa = base_activa
++        self.cambia_base = cambia_base
++        self.falla_catalogo = falla_catalogo
++        self.falla_sql = falla_sql
++        self.catalogo = None
++        self.cerrada = False
++        self.columnas = [("valor",), ("fch",)]
++        self.filas = []
++        self.jconn = Jconn(self)
++
++    def cursor(self):
++        return Cursor(self)
++
++    def close(self):
++        self.cerrada = True
++
++
++def con_conexion(falsa):
++    """Parchea config.coneccion.get_connection para devolver `falsa`."""
++    modulo = types.ModuleType("config.coneccion")
++    modulo.get_connection = lambda: falsa
++    paquete = types.ModuleType("config")
++    paquete.coneccion = modulo
++    return mock.patch.dict(sys.modules, {"config": paquete, "config.coneccion": modulo})
++
++
++def conectar(base, falsa):
++    adaptador = dd.ConexionJdbc("srv", "usr", "pwd", base)
++    with con_conexion(falsa), contextlib.redirect_stdout(io.StringIO()) as salida:
++        ok = adaptador.connect()
++    return adaptador, ok, salida.getvalue()
++
++
++class ConexionJdbcTest(unittest.TestCase):
++    def test_fija_la_base_pedida_y_la_verifica(self):
++        falsa = ConexionFalsa(base_activa="db_envfile")
++        adaptador, ok, _ = conectar("db_biz_servicios", falsa)
++        self.assertTrue(ok)
++        self.assertEqual(falsa.catalogo, "db_biz_servicios")
++        self.assertFalse(falsa.cerrada)
++
++    def test_compara_sin_distinguir_mayusculas(self):
++        falsa = ConexionFalsa(base_activa="DB_BIZ_SERVICIOS", cambia_base=False)
++        _, ok, _ = conectar("db_biz_servicios", falsa)
++        self.assertTrue(ok)
++
++    def test_base_distinta_falla_cerrada(self):
++        falsa = ConexionFalsa(base_activa="otra_base", cambia_base=False)
++        adaptador, ok, salida = conectar("db_biz_servicios", falsa)
++        self.assertFalse(ok)
++        self.assertTrue(falsa.cerrada)
++        self.assertIsNone(adaptador._conn)
++        self.assertIn("db_biz_servicios", salida)
++        self.assertIn("otra_base", salida)
++
++    def test_setcatalog_con_error_falla_cerrada(self):
++        falsa = ConexionFalsa(falla_catalogo="sin permiso en la base")
++        adaptador, ok, salida = conectar("db_biz_servicios", falsa)
++        self.assertFalse(ok)
++        self.assertTrue(falsa.cerrada)
++        self.assertIn("sin permiso", salida)
++
++    def test_get_connection_con_error_falla_cerrada(self):
++        modulo = types.ModuleType("config.coneccion")
++
++        def get_connection():
++            raise EnvironmentError("faltan variables")
++
++        modulo.get_connection = get_connection
++        paquete = types.ModuleType("config")
++        paquete.coneccion = modulo
++        adaptador = dd.ConexionJdbc("s", "u", "p", "db_x")
++        with mock.patch.dict(sys.modules, {"config": paquete, "config.coneccion": modulo}), \
++                contextlib.redirect_stdout(io.StringIO()):
++            self.assertFalse(adaptador.connect())
++
++    def test_execute_query_normaliza_tipos(self):
++        falsa = ConexionFalsa()
++        adaptador, ok, _ = conectar("db_x", falsa)
++        self.assertTrue(ok)
++        import datetime
++        import decimal
++        falsa.filas = [(decimal.Decimal("25.00"), datetime.datetime(2026, 12, 8))]
++        filas = adaptador.execute_query("SELECT valor, fch FROM t")
++        self.assertEqual(filas, [{"valor": "25.00", "fch": "2026-12-08 00:00:00"}])
++
++    def test_execute_query_sin_filas_devuelve_lista_vacia(self):
++        falsa = ConexionFalsa()
++        adaptador, _, _ = conectar("db_x", falsa)
++        self.assertEqual(adaptador.execute_query("SELECT valor, fch FROM t"), [])
++
++    def test_error_del_motor_se_devuelve_como_error(self):
++        falsa = ConexionFalsa()
++        adaptador, _, _ = conectar("db_x", falsa)
++        falsa.falla_sql = "Invalid column name 'zzz'"
++        filas = adaptador.execute_query("SELECT zzz FROM t")
++        self.assertIn("_error", filas[0])
++        self.assertIn("Invalid column name", filas[0]["_error"])
++
++    def test_sin_conexion_devuelve_error(self):
++        adaptador = dd.ConexionJdbc("s", "u", "p", "db_x")
++        self.assertEqual(adaptador.execute_query("SELECT 1")[0]["_error"], "JDBC connection not available")
++
++    def test_close_es_idempotente(self):
++        falsa = ConexionFalsa()
++        adaptador, _, _ = conectar("db_x", falsa)
++        adaptador.close()
++        adaptador.close()
++        self.assertTrue(falsa.cerrada)
++
++
++class ImportacionTest(unittest.TestCase):
++    def test_modulo_importa_y_expone_un_adaptador(self):
++        self.assertTrue(hasattr(dd, "SybaseTsqlConnection"))
++        for nombre in ("connect", "execute_query", "close"):
++            self.assertTrue(callable(getattr(dd.SybaseTsqlConnection, nombre)))
++
++    def test_sin_fcntl_se_usa_el_adaptador_jdbc(self):
++        import importlib
++        sin_wrapper = {"sybase_tsql_wrapper": None}
++        with mock.patch.dict(sys.modules, sin_wrapper):
++            recargado = importlib.reload(dd)
++            self.assertIs(recargado.SybaseTsqlConnection, recargado.ConexionJdbc)
++        importlib.reload(dd)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/scripts/test_transformar_tc.py b/src/scripts/test_transformar_tc.py
+new file mode 100644
+index 0000000..13eab92
+--- /dev/null
++++ b/src/scripts/test_transformar_tc.py
+@@ -0,0 +1,537 @@
++"""Pasos deterministas del transformador de plantilla. Herméticos: la conexión se simula, nunca se toca Sybase."""
++import contextlib
++import io
++import unittest
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++import transformar_tc as t
++
++DOC = """# Casos
++
++### TC01 — Caso uno
++
++#### Plantilla de ejecucion del SP
++
++```sql
++DECLARE @return_code int,
++        @o_id int
++
++EXEC @return_code = base..sp_x
++    @i_a = 1,
++    @o_id = NULL OUTPUT,
++    @o_id = @o_id OUT
++
++SELECT @return_code AS return_code, @o_id
++GO
++```
++
++**Resultado esperado:** `RETURN @w_return`
++
++---
++
++### TC02 — Caso dos
++
++```sql
++EXEC @return_code = base..sp_x
++    @i_a = 2,
++    @o_msg = NULL OUTPUT
++
++SELECT @return_code AS return_code
++GO
++```
++
++**Resultado esperado:** `RETURN 0`
++"""
++
++
++class Respuesta:
++    def __init__(self, resultados=(), errores=0, mensajes=()):
++        self.res = {"resultados": list(resultados), "updates": [], "mensajes": list(mensajes),
++                    "errores": errores, "incompleto": False}
++
++
++class LimpiarTest(unittest.TestCase):
++    def test_quita_duplicado_y_convierte_el_unico(self):
++        nuevo, n = t.limpiar(DOC)
++        self.assertEqual(n, 2)
++        self.assertNotIn("NULL OUTPUT", nuevo)
++        self.assertEqual(nuevo.count("@o_id = @o_id OUT"), 1)
++        self.assertIn("@o_msg = @o_msg OUTPUT", nuevo)
++
++    def test_sin_lineas_no_cambia(self):
++        limpio, _ = t.limpiar(DOC)
++        self.assertEqual(t.limpiar(limpio), (limpio, 0))
++
++
++class CodificacionTest(unittest.TestCase):
++    def test_detecta_interrogacion_por_acento(self):
++        self.assertFalse(t.revisar_codificacion("Cuenta de dep?sito".encode("utf-8"))["ok"])
++
++    def test_texto_correcto_y_signo_legitimo(self):
++        self.assertTrue(t.revisar_codificacion("Depósito ¿ok? sí".encode("utf-8"))["ok"])
++
++    def test_no_utf8(self):
++        self.assertFalse(t.revisar_codificacion("Depósito".encode("latin-1"))["ok"])
++
++
++class ClasificarTest(unittest.TestCase):
++    def test_nativos_y_aplicacion(self):
++        self.assertEqual(t.clasificar_codigo(2601)["categoria"], "DUPLICADO")
++        self.assertEqual(t.clasificar_codigo(546)["categoria"], "FK")
++        self.assertEqual(t.clasificar_codigo(515)["categoria"], "NOT_NULL")
++        self.assertEqual(t.clasificar_codigo(38007)["categoria"], "APLICACION")
++        self.assertEqual(t.clasificar_codigo(7)["categoria"], "DESCONOCIDO")
++
++    def test_mensaje_del_catalogo(self):
++        llamadas = []
++
++        def lote(conn, sql):
++            llamadas.append(sql)
++            return {"resultados": [{"cols": ["mensaje"], "filas": [["  Texto del catálogo "]]}]}
++
++        self.assertEqual(t.mensaje_catalogo(lote, None, 38007), "Texto del catálogo")
++        self.assertIn("cobis..cl_errores", llamadas[0])
++        self.assertIn("38007", llamadas[0])
++
++
++class ResultadoTest(unittest.TestCase):
++    def test_return_reemplaza_la_linea_del_caso(self):
++        linea = t.linea_resultado("return", codigo="0", descripcion="Sin cambios", fecha="2026-12-09",
++                                  outputs={"o_id": "5"})
++        nuevo = t.poner_resultado(DOC, "TC01", linea)
++        self.assertIn("**Resultado esperado:** `RETURN 0` — Sin cambios (verificado 2026-12-09). `o_id=5`.", nuevo)
++        self.assertNotIn("@w_return", nuevo)
++        self.assertIn("`RETURN 0`\n", nuevo.split("### TC02")[1])  # TC02 intacto
++
++    def test_no_ejecutado_exige_razon(self):
++        with self.assertRaises(ValueError):
++            t.linea_resultado("no_ejecutado", razon=" ")
++        linea = t.linea_resultado("no_ejecutado", razon="sin dato alcanzable", evidencias=["a", "b"])
++        self.assertIn("No ejecutado — supuesto_controlado: sin dato alcanzable", linea)
++        self.assertIn("iteración 2: b", linea)
++
++    def test_error_hijo_exige_mensaje(self):
++        with self.assertRaises(ValueError):
++            t.linea_resultado("error_hijo", sp_hijo="sp_h")
++
++    def test_caso_inexistente(self):
++        with self.assertRaises(ValueError):
++            t.poner_resultado(DOC, "TC99", "x")
++
++
++class CierreTest(unittest.TestCase):
++    def test_detecta_marcador_y_null_output(self):
++        with TemporaryDirectory() as d:
++            problemas = t.revisar_cierre(DOC, ruta_src=d)
++        texto = " | ".join(problemas)
++        self.assertIn("RETURN @w_return", texto)
++        self.assertIn("NULL OUTPUT", texto)
++
++    def test_temporal_sin_borrar(self):
++        with TemporaryDirectory() as d:
++            (Path(d) / "_exec_x_TC01.py").write_text("", encoding="utf-8")
++            self.assertIn("temporal sin borrar: _exec_x_TC01.py", t.revisar_cierre(DOC, ruta_src=d))
++
++    def test_resumen(self):
++        nuevo = t.poner_resultado(DOC, "TC01", t.linea_resultado("no_ejecutado", razon="r"))
++        self.assertEqual(t.resumen(nuevo)["no_ejecutado"], 1)
++        self.assertEqual(t.resumen(nuevo)["return"], 1)
++
++
++class EjecutarTest(unittest.TestCase):
++    def _conectar(self, servidor, filas_return):
++        import ejecutar_casos_qa as eq
++        original = eq.ejecutar_lote
++
++        class Conn:
++            closed = False
++
++            def close(self):
++                self.closed = True
++
++        def falso(conn, lote):
++            if "@@servername" in lote:
++                return Respuesta([{"cols": ["s"], "filas": [[servidor]]}]).res
++            return Respuesta([{"cols": ["return_code", "o_id"], "filas": [filas_return]}]).res
++
++        eq.ejecutar_lote = falso
++        self.addCleanup(setattr, eq, "ejecutar_lote", original)
++        return Conn
++
++    def test_ejecuta_y_lee_retorno(self):
++        conn = self._conectar("SYBASE02", ["0", "7"])
++        res = t.ejecutar_tc(conn, DOC.replace("@o_id = NULL OUTPUT,\n    ", ""), "TC01", "SYBASE02")
++        self.assertEqual((res["estado"], res["return_code"], res["outputs"]), ("EJECUTADO", "0", {"o_id": "7"}))
++
++    def test_servidor_no_permitido(self):
++        conn = self._conectar("PRODUCCION", ["0", "7"])
++        res = t.ejecutar_tc(conn, DOC, "TC01", "SYBASE02")
++        self.assertEqual(res["estado"], "SERVIDOR_NO_PERMITIDO")
++
++    def test_sql_con_escritura_no_se_ejecuta(self):
++        doc = DOC.replace("SELECT @return_code AS return_code, @o_id", "DELETE FROM t WHERE 1=1")
++        res = t.ejecutar_tc(lambda: self.fail("no debe conectar"), doc, "TC01", "SYBASE02")
++        self.assertEqual(res["estado"], "SQL_NO_PERMITIDO")
++
++
++DOC_PRE = """# Casos
++
++### TC01 — Caso con entidad existente
++
++```sql
++EXEC @return_code = base..sp_x
++    @i_a = 1
++GO
++```
++
++**PRE — Estado requerido en BD:**
++```sql
++-- Espera: filas
++SELECT TOP 1 id FROM t WHERE k = 1
++```
++
++**Resultado esperado:** `RETURN 0`
++
++---
++
++### TC02 — Entidad inexistente
++
++```sql
++EXEC @return_code = base..sp_x
++GO
++```
++
++**PRE — Estado requerido en BD:**
++```sql
++-- Espera: vacio
++SELECT COUNT(1) AS n FROM t WHERE k = 99
++```
++
++**Resultado esperado:** `RETURN 5`
++
++---
++
++### TC03 — Sin anotacion
++
++```sql
++EXEC @return_code = base..sp_x
++GO
++```
++
++**PRE — Estado requerido en BD:**
++```sql
++SELECT TOP 1 id FROM t
++```
++
++**Resultado esperado:** `RETURN 0`
++"""
++
++
++class FalsoLote:
++    """ejecutar_lote simulado: devuelve tablas/conteos segun el texto de la sentencia."""
++
++    def __init__(self, tablas=None, updates=None, errores=0):
++        self.tablas = tablas or {}
++        self.updates = updates or {}
++        self.errores = errores
++        self.ejecutadas = []
++
++    def __call__(self, conn, sql):
++        self.ejecutadas.append(sql)
++        res = {"resultados": [], "updates": [], "mensajes": [], "errores": self.errores, "incompleto": False}
++        if self.errores:
++            res["mensajes"].append({"tipo": "ERROR", "numero": 207, "estado": "", "texto": "Invalid column name"})
++        for clave, tabla in self.tablas.items():
++            if clave in sql:
++                res["resultados"].append(tabla)
++        for clave, n in self.updates.items():
++            if clave in sql:
++                res["updates"].append(n)
++        return res
++
++
++def tabla(*filas, cols=("v",)):
++    return {"cols": list(cols), "filas": [list(f) for f in filas]}
++
++
++class PreTest(unittest.TestCase):
++    def evaluar(self, pre, falso, dml=False):
++        return t.evaluar_pre(falso, None, pre, ejecutar_dml=dml)
++
++    def test_espera_filas_con_filas_es_ok(self):
++        r = self.evaluar("-- Espera: filas\nSELECT id FROM t", FalsoLote({"FROM t": tabla(["1"])}))
++        self.assertEqual(r["estado"], t.OK)
++
++    def test_espera_filas_sin_filas_es_vacio_accidental(self):
++        r = self.evaluar("-- Espera: filas\nSELECT id FROM t", FalsoLote({"FROM t": tabla()}))
++        self.assertEqual(r["estado"], t.VACIO_ACCIDENTAL)
++
++    def test_espera_vacio_con_filas_es_inesperado(self):
++        r = self.evaluar("-- Espera: vacio\nSELECT id FROM t", FalsoLote({"FROM t": tabla(["1"], ["2"])}))
++        self.assertEqual(r["estado"], t.CON_FILAS_INESPERADAS)
++
++    def test_count_en_cero_cuenta_como_vacio(self):
++        falso = FalsoLote({"COUNT": tabla(["0"], cols=("n",))})
++        self.assertEqual(self.evaluar("-- Espera: vacio\nSELECT COUNT(1) AS n FROM t", falso)["estado"], t.OK)
++        self.assertEqual(self.evaluar("-- Espera: filas\nSELECT COUNT(1) AS n FROM t", falso)["estado"],
++                         t.VACIO_ACCIDENTAL)
++
++    def test_count_mayor_que_cero_no_es_vacio(self):
++        falso = FalsoLote({"COUNT": tabla(["3"], cols=("n",))})
++        self.assertEqual(self.evaluar("-- Espera: vacio\nSELECT COUNT(1) AS n FROM t", falso)["estado"],
++                         t.CON_FILAS_INESPERADAS)
++
++    def test_sin_anotacion_no_clasifica(self):
++        r = self.evaluar("SELECT id FROM t", FalsoLote({"FROM t": tabla()}))
++        self.assertEqual(r["estado"], t.SIN_ANOTACION)
++
++    def test_linea_base_con_su_propia_anotacion(self):
++        pre = "-- Espera: vacio\nSELECT COUNT(1) AS n FROM t WHERE k = 1\n-- Espera: filas\nSELECT MAX(x) AS base FROM t"
++        falso = FalsoLote({"COUNT": tabla(["0"], cols=("n",)), "MAX": tabla(["7"], cols=("base",))})
++        r = self.evaluar(pre, falso)
++        self.assertEqual(r["estado"], t.OK)
++        self.assertEqual([i["espera"] for i in r["sentencias"]], ["vacio", "filas"])
++
++    def test_error_sql_se_informa(self):
++        r = self.evaluar("-- Espera: filas\nSELECT zzz FROM t", FalsoLote(errores=1))
++        self.assertEqual(r["estado"], t.ERROR_SQL)
++        self.assertIn("Invalid column name", r["sentencias"][0]["mensajes"][0])
++
++    def test_dml_no_se_ejecuta_sin_autorizacion(self):
++        falso = FalsoLote()
++        r = self.evaluar("-- Espera: filas\nUPDATE t SET a = 1 WHERE k = 1", falso)
++        self.assertEqual(r["sentencias"][0]["estado"], t.NO_EJECUTADO_DML)
++        self.assertEqual(falso.ejecutadas, [])
++        self.assertEqual(r["estado"], t.NO_VERIFICABLE)
++
++    def test_update_con_cero_filas_es_accidental(self):
++        r = self.evaluar("-- Espera: filas\nUPDATE t SET a = 1 WHERE k = 1", FalsoLote(updates={"UPDATE": 0}), dml=True)
++        self.assertEqual(r["estado"], t.VACIO_ACCIDENTAL)
++
++    def test_update_con_filas_es_ok(self):
++        r = self.evaluar("-- Espera: filas\nUPDATE t SET a = 1 WHERE k = 1", FalsoLote(updates={"UPDATE": 2}), dml=True)
++        self.assertEqual(r["estado"], t.OK)
++
++    def test_delete_con_cero_filas_depende_de_la_anotacion(self):
++        falso = FalsoLote(updates={"DELETE": 0})
++        self.assertEqual(self.evaluar("-- Espera: vacio\nDELETE FROM t WHERE k = 1", falso, dml=True)["estado"], t.OK)
++        self.assertEqual(self.evaluar("-- Espera: filas\nDELETE FROM t WHERE k = 1", falso, dml=True)["estado"],
++                         t.VACIO_ACCIDENTAL)
++
++    def test_pre_con_variables_no_es_verificable(self):
++        r = self.evaluar("-- Espera: filas\nSELECT id FROM t WHERE k = @x", FalsoLote())
++        self.assertEqual(r["estado"], t.NO_VERIFICABLE)
++
++    def test_verificar_pre_rechaza_otro_servidor(self):
++        import ejecutar_casos_qa as eq
++        original = eq.ejecutar_lote
++        eq.ejecutar_lote = lambda conn, sql: {"resultados": [{"cols": ["s"], "filas": [["PRODUCCION"]]}], "updates": [],
++                                              "mensajes": [], "errores": 0, "incompleto": False}
++        self.addCleanup(setattr, eq, "ejecutar_lote", original)
++
++        class Conn:
++            def close(self):
++                pass
++
++        res = t.verificar_pre(Conn, DOC_PRE, "TC01", "SYBASE02")
++        self.assertEqual(res["estado"], "SERVIDOR_NO_PERMITIDO")
++
++    def test_bloque_pre_y_espera(self):
++        self.assertEqual(t.espera_de(t.bloque_pre(DOC_PRE, "TC01")), "filas")
++        self.assertEqual(t.espera_de(t.bloque_pre(DOC_PRE, "TC02")), "vacio")
++        self.assertIsNone(t.espera_de(t.bloque_pre(DOC_PRE, "TC03")))
++
++
++class AvisosEsperaTest(unittest.TestCase):
++    def test_avisa_pre_sin_anotacion(self):
++        avisos = t.avisos_espera(DOC_PRE)
++        self.assertTrue(any(a.startswith("TC03") and "no declara" in a for a in avisos))
++
++    def test_titulo_de_ausencia_con_espera_vacio_no_avisa(self):
++        self.assertFalse(any(a.startswith("TC02") for a in t.avisos_espera(DOC_PRE)))
++
++    def test_espera_vacio_en_caso_de_exito_avisa(self):
++        doc = DOC_PRE.replace("-- Espera: filas", "-- Espera: vacio", 1)
++        self.assertTrue(any(a.startswith("TC01") and "Espera: vacio" in a for a in t.avisos_espera(doc)))
++
++    def test_espera_filas_en_caso_de_ausencia_avisa(self):
++        doc = DOC_PRE.replace("-- Espera: vacio", "-- Espera: filas", 1)
++        self.assertTrue(any(a.startswith("TC02") and "Espera: filas" in a for a in t.avisos_espera(doc)))
++
++
++DOC_C = """# Casos de Prueba - SP `sp_x`
++
++### TC01 — Alta
++
++**Tablas afectadas:** db..t_alta (INSERT), db..t_cfg (SELECT), db..t_mod (UPDATE)
++**Resultado esperado:** `RETURN 0`
++
++**PRE — Estado requerido en BD:**
++
++```sql
++-- PASO: VERIFICACION
++-- NO_APLICA: la ficha no trae verificaciones ejecutables
++-- PASO: ORIGINAL
++SELECT * FROM db..t_alta WHERE id = 9
++SELECT * FROM db..t_cfg WHERE k = 1
++SELECT * FROM db..t_mod WHERE id = 3
++-- respaldo
++SELECT * INTO #o1 FROM db..t_alta WHERE id = 9
++-- PASO: TRANSACCION
++SELECT CASE WHEN @@trancount = 0 THEN 'CUMPLE' ELSE 'NO_CUMPLE' END AS chk_trancount_inicial
++BEGIN TRAN caso_qa
++-- PASO: PREPARACION
++-- POR_PREPARAR: FALTA_PARAMETRO @i_x
++```
++
++**POST — Validaciones en BD:**
++
++```sql
++SELECT 1
++```
++"""
++
++
++class FormatoAgente04Test(unittest.TestCase):
++    def test_solo_evalua_las_lecturas_de_original_y_deduce_la_intencion(self):
++        pre = t.pre_formato_c(t.bloque_pre(DOC_C, "TC01"), t.bloque_de(DOC_C, "TC01"))
++        sentencias = t.sentencias_pre(pre)
++        self.assertEqual([("SELECT", "vacio"), ("SELECT", "filas"), ("SELECT", "filas")],
++                         [(v, e) for v, _, e in sentencias])
++        self.assertNotIn("INTO", pre)
++        self.assertNotIn("trancount", pre)
++
++    def test_un_pre_sin_formato_del_agente_04_no_se_toca(self):
++        self.assertIsNone(t.pre_formato_c("SELECT 1", ""))
++
++    def test_no_avisa_por_falta_de_espera_en_ese_formato(self):
++        self.assertEqual([], t.avisos_espera(DOC_C))
++
++    def test_pre_detecta_vacio_accidental_y_colision(self):
++        def lote(filas_por_tabla):
++            def f(conn, sql):
++                for tabla, filas in filas_por_tabla.items():
++                    if tabla in sql:
++                        return {"errores": [], "mensajes": [], "resultados": [{"cols": ["a"], "filas": filas}], "updates": []}
++                return {"errores": [], "mensajes": [], "resultados": [{"cols": ["a"], "filas": []}], "updates": []}
++            return f
++        pre = t.pre_formato_c(t.bloque_pre(DOC_C, "TC01"), t.bloque_de(DOC_C, "TC01"))
++        ok = t.evaluar_pre(lote({"t_cfg": [(1,)], "t_mod": [(3,)]}), None, pre)
++        self.assertEqual(t.OK, ok["estado"])
++        colision = t.evaluar_pre(lote({"t_alta": [(9,)], "t_cfg": [(1,)], "t_mod": [(3,)]}), None, pre)
++        self.assertEqual(t.CON_FILAS_INESPERADAS, colision["estado"])
++        accidente = t.evaluar_pre(lote({"t_cfg": [(1,)]}), None, pre)
++        self.assertEqual(t.VACIO_ACCIDENTAL, accidente["estado"])
++
++
++class BordesAgente04Test(unittest.TestCase):
++    def _lote(self, resultado):
++        return lambda conn, sql: resultado
++
++    def test_observado_exige_caso_existente_y_linea_de_esperado(self):
++        with self.assertRaises(ValueError):
++            t.poner_observado(DOC, "TC99", "**Resultado esperado:** `RETURN 0`")
++        sin_esperado = DOC_C.replace("**Resultado esperado:** `RETURN 0`\n", "")
++        with self.assertRaises(ValueError):
++            t.poner_observado(sin_esperado, "TC01", "**Resultado esperado:** `RETURN 0`")
++
++    def test_observado_de_cada_tipo_se_cuenta_en_el_resumen(self):
++        doc = DOC_C
++        doc = t.poner_observado(doc, "TC01", t.linea_resultado("msg", msg=(546, 16, 0)))
++        self.assertEqual(1, t.resumen(doc)["msg"])
++        doc = t.poner_observado(doc, "TC01", t.linea_resultado("error_hijo", sp_hijo="sp_h", mensaje="m"))
++        self.assertEqual({"msg": 0, "error_hijo": 1}, {k: t.resumen(doc)[k] for k in ("msg", "error_hijo")})
++        self.assertEqual(1, doc.count("**Observado (agente 04):**"))
++
++    def test_tabla_no_declarada_o_sin_operacion_espera_filas(self):
++        doc = DOC_C.replace("**Tablas afectadas:** db..t_alta (INSERT), db..t_cfg (SELECT), db..t_mod (UPDATE)",
++                            "**Tablas afectadas:** ninguna")
++        pre = t.pre_formato_c(t.bloque_pre(doc, "TC01"), t.bloque_de(doc, "TC01"))
++        self.assertEqual(["filas"] * 3, [e for _, _, e in t.sentencias_pre(pre)])
++
++    def test_operacion_en_minusculas_y_prefijo_de_base(self):
++        doc = DOC_C.replace("db..t_alta (INSERT)", "db..T_ALTA (insert)")
++        pre = t.pre_formato_c(t.bloque_pre(doc, "TC01"), t.bloque_de(doc, "TC01"))
++        self.assertEqual("vacio", t.sentencias_pre(pre)[0][2])
++
++    def test_pre_sin_lecturas_no_es_verificable(self):
++        doc = DOC_C.replace("SELECT * FROM db..t_alta WHERE id = 9\n", "").replace(
++            "SELECT * FROM db..t_cfg WHERE k = 1\n", "").replace("SELECT * FROM db..t_mod WHERE id = 3\n", "")
++        res = t.verificar_pre(lambda: (_ for _ in ()).throw(AssertionError("no debe conectar")), doc, "TC01", "SYBASE02")
++        self.assertEqual(t.NO_VERIFICABLE, res["estado"])
++
++    def test_error_sql_en_una_lectura_se_informa(self):
++        pre = t.pre_formato_c(t.bloque_pre(DOC_C, "TC01"), t.bloque_de(DOC_C, "TC01"))
++        res = t.evaluar_pre(self._lote({"errores": [1], "mensajes": [{"texto": "Msg 208"}], "resultados": [], "updates": []}),
++                            None, pre)
++        self.assertEqual(t.ERROR_SQL, res["estado"])
++
++    def test_servidor_distinto_de_desarrollo_se_rechaza_sin_ejecutar_el_pre(self):
++        ejecutadas = []
++
++        class Conn:
++            def close(self):
++                pass
++
++        import ejecutar_casos_qa as eq
++        original = eq.ejecutar_lote
++        eq.ejecutar_lote = lambda conn, sql: (ejecutadas.append(sql) or {"errores": [], "mensajes": [],
++                                                                         "resultados": [{"cols": ["s"], "filas": [("SYBASE01",)]}],
++                                                                         "updates": []})
++        try:
++            res = t.verificar_pre(lambda: Conn(), DOC_C, "TC01", "SYBASE02")
++        finally:
++            eq.ejecutar_lote = original
++        self.assertEqual("SERVIDOR_NO_PERMITIDO", res["estado"])
++        self.assertEqual(1, len(ejecutadas))  # solo la consulta del nombre del servidor
++
++    def test_cli_resultado_con_caso_inexistente_falla(self):
++        with TemporaryDirectory() as d:
++            ruta = Path(d) / "doc.md"
++            ruta.write_text(DOC_C, encoding="utf-8")
++            with self.assertRaises(ValueError):
++                t.main(["resultado", "--documento", str(ruta), "--tc", "TC99", "--tipo", "return", "--codigo", "0"])
++
++
++class CliTest(unittest.TestCase):
++    def test_limpiar_y_resultado_sobre_archivo(self):
++        with TemporaryDirectory() as d:
++            ruta = Path(d) / "doc.md"
++            ruta.write_text(DOC, encoding="utf-8")
++            with contextlib.redirect_stdout(io.StringIO()):
++                self.assertEqual(t.main(["limpiar", "--documento", str(ruta)]), 0)
++                self.assertEqual(t.main(["resultado", "--documento", str(ruta), "--tc", "TC01", "--tipo", "return",
++                                         "--codigo", "0"]), 0)
++            texto = ruta.read_text(encoding="utf-8")
++            self.assertNotIn("NULL OUTPUT", texto)
++            self.assertIn("**Observado (agente 04):** `RETURN 0`", texto)
++
++    def test_resumen_cuenta_lo_observado(self):
++        antes = t.resumen(DOC)
++        nuevo = t.poner_observado(DOC, "TC01", t.linea_resultado("no_ejecutado", razon="sin dato"))
++        despues = t.resumen(nuevo)
++        self.assertEqual(antes["total"], despues["total"])
++        self.assertEqual(antes["no_ejecutado"] + 1, despues["no_ejecutado"])
++
++    def test_resultado_no_reescribe_el_esperado_salvo_que_se_pida(self):
++        esperado = [l for l in DOC.splitlines() if l.startswith("**Resultado esperado:**")]
++        with TemporaryDirectory() as d:
++            ruta = Path(d) / "doc.md"
++            ruta.write_text(DOC, encoding="utf-8")
++            with contextlib.redirect_stdout(io.StringIO()):
++                for codigo in ("0", "5"):  # repetir actualiza la misma línea, no la duplica
++                    t.main(["resultado", "--documento", str(ruta), "--tc", "TC01", "--tipo", "return", "--codigo", codigo])
++            texto = ruta.read_text(encoding="utf-8")
++            self.assertEqual(1, texto.count("**Observado (agente 04):**"))
++            self.assertIn("`RETURN 5`", texto)
++            for linea in esperado:
++                self.assertIn(linea, texto)
++            with contextlib.redirect_stdout(io.StringIO()):
++                t.main(["resultado", "--documento", str(ruta), "--tc", "TC01", "--tipo", "return", "--codigo", "7",
++                        "--reemplazar-esperado"])
++            self.assertIn("**Resultado esperado:** `RETURN 7`", ruta.read_text(encoding="utf-8"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/scripts/test_validate_external_tc.py b/src/scripts/test_validate_external_tc.py
+new file mode 100644
+index 0000000..7ef8b02
+--- /dev/null
++++ b/src/scripts/test_validate_external_tc.py
+@@ -0,0 +1,93 @@
++"""Validador de documentos externos: etiqueta de no ejecutado y PRE que espera vacío. Herméticos, sin BD."""
++import unittest
++
++import validate_external_tc as v
++
++DOC = """# Casos de Prueba - SP `sp_x`
++
++### TC01 — Con entidad existente
++
++**PRE — Estado requerido en BD:**
++```sql
++-- Espera: filas
++SELECT TOP 1 id FROM db..t WHERE k = 1
++```
++
++**Resultado esperado:** `RETURN 0`
++
++---
++
++### TC02 — Entidad inexistente
++
++**PRE — Estado requerido en BD:**
++```sql
++-- Espera: vacio
++SELECT TOP 1 id FROM db..t WHERE k = 99
++```
++
++**Resultado esperado:** `RETURN 5`
++
++---
++
++### TC03 — Sin anotación
++
++**PRE — Estado requerido en BD:**
++```sql
++SELECT TOP 1 id FROM db..t WHERE k = 2
++```
++
++**Resultado esperado:** `RETURN 0`
++"""
++
++
++def tipos_return(resultado):
++    violaciones = resultado[0] if isinstance(resultado, tuple) else resultado
++    return [x["tipo"] for x in violaciones if x["tipo"].startswith("RETURN")]
++
++
++def validar(resultado_esperado):
++    return tipos_return(v.validate("### TC01 — x\n\n**Resultado esperado:** %s\n" % resultado_esperado))
++
++
++class ResultadoEsperadoTest(unittest.TestCase):
++    def test_return_numerico_y_excepcion_nativa(self):
++        self.assertEqual(validar("`RETURN 0`"), [])
++        self.assertEqual(validar("`Msg 247, Level 16, State 1`"), [])
++
++    def test_no_ejecutado_con_razon(self):
++        self.assertEqual(validar("`No ejecutado — supuesto_controlado: sin dato alcanzable`"), [])
++
++    def test_no_ejecutado_sin_razon_se_rechaza(self):
++        self.assertEqual(validar("`No ejecutado — supuesto_controlado:`"), ["RETURN_AUSENTE"])
++
++    def test_texto_libre_se_rechaza(self):
++        self.assertEqual(validar("texto libre"), ["RETURN_AUSENTE"])
++
++
++class PreEsperaVacioTest(unittest.TestCase):
++    def test_espera_vacio_va_a_no_data(self):
++        queries, no_data, pendientes = v.build_discovery_queries(DOC)
++        self.assertEqual({q["alias"] for q in queries}, {"TC01_pre", "TC03_pre"})
++        self.assertEqual(no_data, [{"tc_id": "TC02", "motivo": "espera_vacio"}])
++        self.assertEqual(pendientes, [])
++
++    def test_espera_filas_sigue_siendo_consulta_verificable(self):
++        queries, _, _ = v.build_discovery_queries(DOC)
++        self.assertTrue(any(q["alias"] == "TC01_pre" for q in queries))
++
++    def test_la_anotacion_no_se_confunde_con_otro_comentario(self):
++        doc = DOC.replace("-- Espera: vacio", "-- Condicion: la fila no existe (vacio)")
++        _, no_data, _ = v.build_discovery_queries(doc)
++        self.assertEqual(no_data, [])
++
++
++class EntornoTest(unittest.TestCase):
++    def test_dotenv_es_opcional(self):
++        self.assertTrue(callable(v._ensure_sybase_env_from_root_env))
++
++    def test_subprocesos_en_utf8(self):
++        self.assertEqual(v._ENV_UTF8.get("PYTHONUTF8"), "1")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/src/scripts/transformar_tc.py b/src/scripts/transformar_tc.py
+new file mode 100644
+index 0000000..45e3b83
+--- /dev/null
++++ b/src/scripts/transformar_tc.py
+@@ -0,0 +1,670 @@
++#!/usr/bin/env python
++"""Pasos deterministas del agente 04 (agente-qa-auto-04-transformador-plantilla-sp).
++
++Sirve a cualquier SP: no guarda códigos, tablas ni mensajes de un procedimiento concreto. Los mensajes de
++aplicación se leen de cobis..cl_errores (fuente de verdad); aquí solo hay categorías de error nativas de Sybase.
++
++  python -X utf8 src/scripts/transformar_tc.py exec        --documento <doc> --tc TC01 --servidor-esperado SYBASE02
++  python -X utf8 src/scripts/transformar_tc.py clasificar  --codigo 2601 [--servidor-esperado SYBASE02]
++  python -X utf8 src/scripts/transformar_tc.py pre         --documento <doc> --tc TC01 --servidor-esperado SYBASE02 [--ejecutar-dml]
++  python -X utf8 src/scripts/transformar_tc.py resultado   --documento <doc> --tc TC01 --tipo return --codigo 0 --descripcion "..."
++  python -X utf8 src/scripts/transformar_tc.py limpiar     --documento <doc>
++  python -X utf8 src/scripts/transformar_tc.py codificacion --documento <doc>
++  python -X utf8 src/scripts/transformar_tc.py cierre      --documento <doc>
++"""
++
++import argparse
++import datetime
++import json
++import re
++import sys
++from pathlib import Path
++
++SRC = Path(__file__).resolve().parents[1]
++ENCABEZADO_TC_RE = re.compile(r"^###\s+(TC\d+\w*)\b.*$", re.MULTILINE)
++FIN_BLOQUE_RE = re.compile(r"^#{2,3}\s", re.MULTILINE)
++NULL_OUT_RE = re.compile(r"^[ \t]*(@o_\w+)[ \t]*=[ \t]*NULL[ \t]+OUT(?:PUT)?[ \t]*(,?)[ \t]*\r?\n", re.MULTILINE | re.IGNORECASE)
++RESULTADO_RE = re.compile(r"^\*\*Resultado esperado:\*\*.*$", re.MULTILINE)
++RETURN_VAR_RE = re.compile(r"RETURN\s+@w_return", re.IGNORECASE)
++INTERROGACION_RE = re.compile(r"(?<=[A-Za-zÁÉÍÓÚÜáéíóúüñÑ])\?(?=[A-Za-zÁÉÍÓÚÜáéíóúüñÑ])")
++SQL_FENCE_RE = re.compile(r"```sql\s*\n(.*?)```", re.DOTALL)
++PRE_BLOQUE_RE = re.compile(r"\*\*PRE\s*[—–\-]\s*Estado requerido en BD:\*\*\s*```sql\s*\n(.*?)```", re.DOTALL)
++ESPERA_RE = re.compile(r"^[ \t]*--[ \t]*Espera:[ \t]*(filas|vac[ií]o)\b", re.MULTILINE | re.IGNORECASE)
++VERBOS_DML = ("INSERT", "UPDATE", "DELETE")
++ESCRITURA_BLOQUE_RE = re.compile(r"(?i)\b(insert|update|delete|drop|create|truncate|alter|grant|revoke)\b")
++
++# Categorías nativas de Sybase: no pertenecen a ningún SP. Código → (categoría, acción).
++CATEGORIAS = {
++    "DUPLICADO": ("clave duplicada", "Reejecutar con otro valor de la clave; anotar la colisión.", (2601, 2627)),
++    "FK": ("violación de clave foránea",
++           "El camino ejecutado escribe un hijo sin su padre: cambiar el parámetro que elige esa rama "
++           "(leerlo en el código del SP) o crear el padre en el fixture con su POST.", (546, 547)),
++    "NOT_NULL": ("nulo en columna obligatoria", "Error del EXEC o del dato, no del SP: pasar un valor real.", (515,)),
++    "CONVERSION": ("conversión o valor fuera de rango",
++                   "Registrar `Msg n, Level n, State n` como resultado si es el efecto buscado; si no, corregir el valor.",
++                   (241, 242, 245, 247, 249, 256, 257, 8114)),
++    "SP_NO_EXISTE": ("procedimiento u objeto inexistente", "Verificar base, nombre y permisos antes de seguir.", (208, 2812)),
++    "SINTAXIS": ("sintaxis o variable no declarada", "Corregir el EXEC del documento.", (102, 137, 156, 170, 174)),
++    "BLOQUEO": ("bloqueo o transacción", "Reintentar; confirmar trancount 0 antes de continuar.", (1205, 3902, 3903)),
++}
++ACCION_APLICACION = ("error de aplicación (catálogo cl_errores)",
++                     "`RETURN error_hijo` con el texto del catálogo. Identificar en el código del SP qué dato de la "
++                     "base provoca esa validación y elegir un valor que ya la cumpla; no modificar configuración compartida.")
++ACCION_DESCONOCIDO = ("código no categorizado", "Leer el código del SP o del hijo que lo emite; consultar cl_errores.")
++
++
++def clasificar_codigo(codigo):
++    """{codigo, categoria, descripcion, accion}. Solo conoce categorías nativas; el mensaje de aplicación va aparte."""
++    codigo = int(codigo)
++    for nombre, (descripcion, accion, codigos) in CATEGORIAS.items():
++        if codigo in codigos:
++            return {"codigo": codigo, "categoria": nombre, "descripcion": descripcion, "accion": accion}
++    if codigo >= 20000:
++        descripcion, accion = ACCION_APLICACION
++        return {"codigo": codigo, "categoria": "APLICACION", "descripcion": descripcion, "accion": accion}
++    descripcion, accion = ACCION_DESCONOCIDO
++    return {"codigo": codigo, "categoria": "DESCONOCIDO", "descripcion": descripcion, "accion": accion}
++
++
++def mensaje_catalogo(ejecutar_lote, conn, codigo):
++    """Texto de cobis..cl_errores para un código, o None si no existe. Solo lectura."""
++    res = ejecutar_lote(conn, "SELECT mensaje FROM cobis..cl_errores WHERE numero = %d" % int(codigo))
++    for tabla in res["resultados"]:
++        if tabla["filas"]:
++            return (tabla["filas"][0][0] or "").strip()
++    return None
++
++
++# ── documento ──
++
++def bloques(texto):
++    """{tc: (inicio, fin)} con las posiciones del bloque de cada caso."""
++    posiciones = {}
++    for m in ENCABEZADO_TC_RE.finditer(texto):
++        sig = FIN_BLOQUE_RE.search(texto, m.end())
++        posiciones[m.group(1)] = (m.start(), sig.start() if sig else len(texto))
++    return posiciones
++
++
++def bloque_de(texto, tc):
++    pos = bloques(texto).get(tc)
++    if pos is None:
++        raise ValueError("el documento no tiene el caso %s" % tc)
++    return texto[pos[0]:pos[1]]
++
++
++def sql_de_ejecucion(bloque):
++    """Primer bloque ```sql del caso (plantilla de ejecución del SP)."""
++    m = SQL_FENCE_RE.search(bloque)
++    if not m:
++        raise ValueError("el caso no trae bloque sql de ejecución")
++    return m.group(1).strip()
++
++
++# ── limpiar ──
++
++def limpiar(texto):
++    """(texto, n): quita `@o_x = NULL OUTPUT`. Si el EXEC no trae `@o_x = @o_x OUT`, lo convierte en esa forma."""
++    cuenta = 0
++    salida = []
++    # se trabaja por caso para decidir con las líneas del mismo EXEC
++    pos_orden = sorted(bloques(texto).values())
++    cursor = 0
++    for inicio, fin in pos_orden:
++        salida.append(texto[cursor:inicio])
++        bloque = texto[inicio:fin]
++
++        def reemplazo(m, bloque=bloque):
++            nonlocal cuenta
++            nombre = m.group(1)
++            cuenta += 1
++            if re.search(r"(?im)^\s*%s\s*=\s*%s\s+OUT(?:PUT)?\b" % (re.escape(nombre), re.escape(nombre)), bloque):
++                return ""
++            return "    %s = %s OUTPUT%s\n" % (nombre, nombre, m.group(2))
++
++        salida.append(NULL_OUT_RE.sub(reemplazo, bloque))
++        cursor = fin
++    salida.append(texto[cursor:])
++    nuevo = "".join(salida)
++    # una coma sobrante antes de `SELECT`/`GO` tras quitar la última línea de parámetros
++    nuevo = re.sub(r",([ \t]*\r?\n[ \t]*\r?\n?[ \t]*(?:SELECT|GO)\b)", r"\1", nuevo)
++    return nuevo, cuenta
++
++
++# ── codificación ──
++
++def revisar_codificacion(datos):
++    """{ok, caracteres_reemplazo, interrogaciones_en_palabras, lineas}: UTF-8 estricto y sin `?` por acento."""
++    try:
++        texto = datos.decode("utf-8")
++    except UnicodeDecodeError as exc:
++        return {"ok": False, "error": "no es UTF-8: %s" % exc, "caracteres_reemplazo": 0,
++                "interrogaciones_en_palabras": 0, "lineas": []}
++    lineas = [i + 1 for i, linea in enumerate(texto.splitlines()) if INTERROGACION_RE.search(linea)]
++    reemplazo = texto.count("\ufffd")
++    return {"ok": not lineas and reemplazo == 0, "caracteres_reemplazo": reemplazo,
++            "interrogaciones_en_palabras": len(INTERROGACION_RE.findall(texto)), "lineas": lineas[:20]}
++
++
++# ── resultado esperado ──
++
++def linea_resultado(tipo, codigo=None, descripcion="", fecha=None, outputs=None, msg=None, sp_hijo="",
++                    mensaje="", razon="", evidencias=None):
++    fecha = fecha or datetime.date.today().isoformat()
++    if tipo == "return":
++        salida = "`RETURN %s`" % int(codigo)
++        if descripcion:
++            salida += " — %s (verificado %s)." % (descripcion.rstrip("."), fecha)
++        if outputs:
++            salida += " " + ", ".join("`%s=%s`" % (k, v) for k, v in outputs.items()) + "."
++        return "**Resultado esperado:** " + salida
++    if tipo == "msg":
++        n, nivel, estado = msg
++        return "**Resultado esperado:** `Msg %d, Level %d, State %d`%s" % (
++            n, nivel, estado, " — %s (verificado %s)." % (descripcion.rstrip("."), fecha) if descripcion else "")
++    if tipo == "error_hijo":
++        if not (sp_hijo and mensaje):
++            raise ValueError("error_hijo exige --sp-hijo y --mensaje (texto de cl_errores)")
++        return "**Resultado esperado:** `RETURN error_hijo` — %s: %s (%s)%s" % (
++            sp_hijo, mensaje, fecha, " " + descripcion if descripcion else "")
++    if tipo == "no_ejecutado":
++        if not razon.strip():
++            raise ValueError("no_ejecutado exige --razon")
++        salida = "**Resultado esperado:** `No ejecutado — supuesto_controlado: %s`" % razon.strip()
++        if evidencias:
++            salida += " Evidencia: " + " | ".join("iteración %d: %s" % (i + 1, e) for i, e in enumerate(evidencias))
++        return salida
++    raise ValueError("tipo desconocido: %s" % tipo)
++
++
++def poner_resultado(texto, tc, linea):
++    pos = bloques(texto).get(tc)
++    if pos is None:
++        raise ValueError("el documento no tiene el caso %s" % tc)
++    inicio, fin = pos
++    bloque = texto[inicio:fin]
++    if not RESULTADO_RE.search(bloque):
++        raise ValueError("el caso %s no trae la línea **Resultado esperado:**" % tc)
++    return texto[:inicio] + RESULTADO_RE.sub(lambda _m: linea, bloque, count=1) + texto[fin:]
++
++
++OBSERVADO_PREFIJO = "**Observado (agente 04):** "
++
++
++def poner_observado(texto, tc, linea):
++    """Deja lo observado en su propia línea, justo debajo de **Resultado esperado:**, sin tocar el esperado
++    (en el flujo QA_MANUAL el esperado nunca se reescribe para que coincida con lo observado)."""
++    pos = bloques(texto).get(tc)
++    if pos is None:
++        raise ValueError("el documento no tiene el caso %s" % tc)
++    inicio, fin = pos
++    bloque = texto[inicio:fin]
++    m = RESULTADO_RE.search(bloque)
++    if not m:
++        raise ValueError("el caso %s no trae la línea **Resultado esperado:**" % tc)
++    observado = OBSERVADO_PREFIJO + linea.split("** ", 1)[1] if "** " in linea else OBSERVADO_PREFIJO + linea
++    previa = re.compile(r"^" + re.escape(OBSERVADO_PREFIJO) + r".*$", re.MULTILINE)
++    if previa.search(bloque):
++        bloque = previa.sub(lambda _m: observado, bloque, count=1)
++    else:
++        bloque = bloque[:m.end()] + "\n" + observado + bloque[m.end():]
++    return texto[:inicio] + bloque + texto[fin:]
++
++
++# ── cierre ──
++
++def revisar_cierre(texto, ruta_src=SRC):
++    """Lista de problemas del documento antes de entregarlo (vacía = listo)."""
++    problemas = []
++    if RETURN_VAR_RE.search(texto):
++        problemas.append("queda `RETURN @w_return` en el documento")
++    if NULL_OUT_RE.search(texto):
++        problemas.append("quedan líneas `@o_x = NULL OUTPUT`")
++    cod = revisar_codificacion(texto.encode("utf-8"))
++    if not cod["ok"]:
++        problemas.append("codificación: %d `?` entre letras, %d caracteres de reemplazo"
++                         % (cod["interrogaciones_en_palabras"], cod["caracteres_reemplazo"]))
++    for patron in ("_diag_*.py", "_exec_*.py"):
++        for archivo in Path(ruta_src).glob(patron):
++            problemas.append("temporal sin borrar: %s" % archivo.name)
++    sys.path.insert(0, str(Path(__file__).resolve().parent))
++    import validate_external_tc
++    resultado = validate_external_tc.validate(texto)
++    violaciones = resultado[0] if isinstance(resultado, tuple) else resultado
++    for v in violaciones:
++        problemas.append("validador %s (línea %s): %s" % (v.get("tipo"), v.get("linea"), v.get("detalle", "")))
++    return problemas
++
++
++def resumen(texto):
++    """Conteo de casos por tipo de resultado: el de la línea **Observado (agente 04):** si el agente ya resolvió el
++    caso; si no, el de **Resultado esperado:**."""
++    conteo = {"total": 0, "return": 0, "msg": 0, "error_hijo": 0, "no_ejecutado": 0, "sin_resultado": 0}
++    for tc in bloques(texto):
++        conteo["total"] += 1
++        bloque = bloque_de(texto, tc)
++        m = (re.search(r"^" + re.escape(OBSERVADO_PREFIJO) + r".*$", bloque, re.MULTILINE)
++             or RESULTADO_RE.search(bloque))
++        linea = m.group(0) if m else ""
++        if "No ejecutado" in linea:
++            conteo["no_ejecutado"] += 1
++        elif "RETURN error_hijo" in linea:
++            conteo["error_hijo"] += 1
++        elif re.search(r"RETURN\s+-?\d+", linea):
++            conteo["return"] += 1
++        elif re.search(r"Msg\s+\d+", linea):
++            conteo["msg"] += 1
++        else:
++            conteo["sin_resultado"] += 1
++    return conteo
++
++
++# ── exec ──
++
++def ejecutar_tc(conectar, texto, tc, servidor_esperado):
++    """Ejecuta el EXEC del caso en una conexión propia y devuelve {estado, return_code, outputs, mensajes}."""
++    sys.path.insert(0, str(Path(__file__).resolve().parent))
++    import ejecutar_casos_qa as eq
++    sql = sql_de_ejecucion(bloque_de(texto, tc))
++    codigo = eq._codigo_sql(sql)
++    if eq.PROHIBIDAS_RE.search(codigo) or ESCRITURA_BLOQUE_RE.search(codigo):
++        return {"estado": "SQL_NO_PERMITIDO", "tc": tc, "return_code": None, "outputs": {}, "mensajes": []}
++    conn = conectar()
++    try:
++        servidor = (eq.escalar(eq.ejecutar_lote(conn, "SELECT @@servername")) or "").strip()
++        if not eq.servidor_permitido(servidor, servidor_esperado):
++            return {"estado": "SERVIDOR_NO_PERMITIDO", "tc": tc, "servidor": servidor, "return_code": None,
++                    "outputs": {}, "mensajes": []}
++        salida = {"estado": "EJECUTADO", "tc": tc, "servidor": servidor, "return_code": None, "outputs": {},
++                  "mensajes": []}
++        for lote in eq.lotes_de(sql):
++            res = eq.ejecutar_lote(conn, lote)
++            salida["mensajes"].extend(res["mensajes"])
++            for tabla in res["resultados"]:
++                if "return_code" in [c.lower() for c in tabla["cols"]] and tabla["filas"]:
++                    fila = tabla["filas"][0]
++                    for col, valor in zip(tabla["cols"], fila):
++                        if col.lower() == "return_code":
++                            salida["return_code"] = valor
++                        else:
++                            salida["outputs"][col] = valor
++            if res["errores"]:
++                salida["estado"] = "ERROR_EN_EXEC"
++        return salida
++    finally:
++        try:
++            conn.close()
++        except Exception:  # noqa: BLE001 - cierre best-effort
++            pass
++
++
++# ── pre: ¿el PRE devuelve (o afecta) lo que el caso espera? ──
++
++OK, VACIO_ACCIDENTAL, CON_FILAS_INESPERADAS = "OK", "VACIO_ACCIDENTAL", "CON_FILAS_INESPERADAS"
++SIN_ANOTACION, NO_VERIFICABLE, NO_EJECUTADO_DML, ERROR_SQL = "SIN_ANOTACION", "NO_VERIFICABLE", "NO_EJECUTADO_DML", "ERROR_SQL"
++ESTADOS_MALOS = (VACIO_ACCIDENTAL, CON_FILAS_INESPERADAS, ERROR_SQL)
++
++
++def bloque_pre(texto, tc):
++    """SQL del bloque PRE del caso, o None si no tiene."""
++    m = PRE_BLOQUE_RE.search(bloque_de(texto, tc))
++    return m.group(1).strip() if m else None
++
++
++def espera_de(pre_sql):
++    """'filas' | 'vacio' | None según la línea `-- Espera:` del PRE."""
++    m = ESPERA_RE.search(pre_sql or "")
++    if not m:
++        return None
++    return "vacio" if m.group(1).lower().startswith("vac") else "filas"
++
++
++def _lotes(sql):
++    lotes, actual = [], []
++    for linea in (sql or "").splitlines():
++        if linea.strip().upper() == "GO":
++            if "".join(actual).strip():
++                lotes.append("\n".join(actual))
++            actual = []
++        else:
++            actual.append(linea)
++    if "".join(actual).strip():
++        lotes.append("\n".join(actual))
++    return lotes
++
++
++def _valor_espera(m):
++    return "vacio" if m.group(1).lower().startswith("vac") else "filas"
++
++
++def sentencias_pre(pre_sql):
++    """[(verbo, texto, espera)] o None si no es separable con seguridad.
++
++    Cada línea `-- Espera:` vale para las sentencias que le siguen hasta la próxima anotación (así una
++    consulta de línea base puede llevar `-- Espera: filas` dentro de un PRE que espera vacío). Lo que
++    quede antes de la primera anotación hereda el valor de esa primera anotación."""
++    import sql_readonly_guard as guard
++    segmentos, actual, lineas = [], espera_de(pre_sql), []
++    for linea in (pre_sql or "").splitlines():
++        m = ESPERA_RE.match(linea)
++        if m:
++            segmentos.append((actual, "\n".join(lineas)))
++            actual, lineas = _valor_espera(m), []
++        else:
++            lineas.append(linea)
++    segmentos.append((actual, "\n".join(lineas)))
++    sentencias = []
++    for espera, texto in segmentos:
++        for lote in _lotes(texto):
++            limpio = guard.strip_sql_comments(lote)
++            if not limpio.strip():
++                continue
++            if "@" in limpio:  # variables: el lote no se puede partir sin perder su contexto
++                return None
++            partes = guard.split_sql_statements(limpio)
++            if not partes:
++                return None
++            for parte in partes:
++                m = re.match(r"\s*([A-Za-z]+)\b", parte)
++                sentencias.append(((m.group(1).upper() if m else ""), parte.strip(), espera))
++    return sentencias
++
++
++def es_vacio(tabla):
++    """Un SELECT es 'vacío' si no trae filas, o si trae una sola fila con todo numérico en 0 (COUNT/EXISTS)."""
++    filas = tabla["filas"]
++    if not filas:
++        return True
++    if len(filas) == 1:
++        try:
++            return all(v is not None and float(v) == 0 for v in filas[0])
++        except (TypeError, ValueError):
++            return False
++    return False
++
++
++def veredicto_select(espera, tabla):
++    if espera is None:
++        return SIN_ANOTACION
++    vacio = es_vacio(tabla)
++    if espera == "filas":
++        return VACIO_ACCIDENTAL if vacio else OK
++    return OK if vacio else CON_FILAS_INESPERADAS
++
++
++def veredicto_dml(verbo, espera, afectadas):
++    """UPDATE/INSERT deben afectar filas. DELETE: 0 filas solo es normal si el PRE declara que espera vacío."""
++    if afectadas is None:
++        return NO_VERIFICABLE
++    if afectadas > 0:
++        return OK
++    if verbo == "DELETE" and espera == "vacio":
++        return OK
++    return VACIO_ACCIDENTAL
++
++
++def evaluar_pre(ejecutar_lote, conn, pre_sql, ejecutar_dml=False, prohibidas=None, escritura=None):
++    """Ejecuta cada sentencia del PRE por separado (misma conexión) y la compara con `-- Espera:`.
++    Los SELECT son de solo lectura. El DML solo corre con ejecutar_dml=True (fixture autorizado)."""
++    import sql_readonly_guard as guard
++    espera = espera_de(pre_sql)
++    sentencias = sentencias_pre(pre_sql)
++    salida = {"espera": espera, "sentencias": [], "estado": OK}
++    if sentencias is None:
++        salida["estado"] = NO_VERIFICABLE
++        salida["motivo"] = "el PRE usa variables o no se puede separar en sentencias"
++        return salida
++    for n, (verbo, texto, esp) in enumerate(sentencias, 1):
++        item = {"n": n, "verbo": verbo, "espera": esp}
++        if verbo == "SELECT":
++            seguro, _ = guard.is_strictly_readonly_query(texto)
++            if not seguro:
++                item["estado"] = NO_VERIFICABLE
++            else:
++                res = ejecutar_lote(conn, texto)
++                if res["errores"]:
++                    item["estado"], item["mensajes"] = ERROR_SQL, [m["texto"] for m in res["mensajes"]]
++                elif not res["resultados"]:
++                    item["estado"] = NO_VERIFICABLE
++                else:
++                    tabla = res["resultados"][0]
++                    item["filas"] = len(tabla["filas"])
++                    item["estado"] = veredicto_select(esp, tabla)
++        elif verbo in VERBOS_DML:
++            if prohibidas is not None and prohibidas.search(texto):
++                item["estado"] = NO_VERIFICABLE
++            elif not ejecutar_dml:
++                item["estado"] = NO_EJECUTADO_DML
++            else:
++                res = ejecutar_lote(conn, texto)
++                if res["errores"]:
++                    item["estado"], item["mensajes"] = ERROR_SQL, [m["texto"] for m in res["mensajes"]]
++                else:
++                    afectadas = res["updates"][0] if res["updates"] else None
++                    item["afectadas"] = afectadas
++                    item["estado"] = veredicto_dml(verbo, esp, afectadas)
++        else:
++            item["estado"] = NO_VERIFICABLE
++        salida["sentencias"].append(item)
++    estados = [i["estado"] for i in salida["sentencias"]]
++    for malo in ESTADOS_MALOS:
++        if malo in estados:
++            salida["estado"] = malo
++            return salida
++    if espera is None and any(v == "SELECT" for v, _, _ in sentencias):
++        salida["estado"] = SIN_ANOTACION
++    elif NO_VERIFICABLE in estados or NO_EJECUTADO_DML in estados:
++        salida["estado"] = NO_VERIFICABLE
++    return salida
++
++
++# ── PRE del formato QA_MANUAL del agente 04 (PASO: VERIFICACION / ORIGINAL / PREPARACION / TRANSACCION) ──
++
++PASO_RE = re.compile(r"^--\s*PASO:\s*(\w+)", re.IGNORECASE)
++OPERACION_TABLA_RE = re.compile(r"([\w.]+)\s*\((INSERT|UPDATE|DELETE|SELECT)\)", re.IGNORECASE)
++
++
++def pre_formato_c(pre_sql, bloque):
++    """Convierte el PRE generado por el agente 04 en un PRE con `-- Espera:`, o None si no tiene ese formato.
++
++    Solo se evalúan las lecturas de `-- PASO: VERIFICACION` y `-- PASO: ORIGINAL` (SELECT sin INTO). El respaldo,
++    la transacción y la preparación los ejecuta el script del documento y no se tocan aquí. La intención se deduce
++    de la operación que el caso declara sobre cada tabla en **Tablas afectadas:** (INSERT: la fila no debe existir;
++    UPDATE, DELETE y SELECT: debe existir), de modo que no hace falta anotarla a mano."""
++    if not re.search(r"(?im)^--\s*PASO:\s*ORIGINAL", pre_sql or ""):
++        return None
++    operaciones = {}
++    declaradas = re.search(r"\*\*Tablas afectadas:\*\*(.*)", bloque or "")
++    for tabla, op in OPERACION_TABLA_RE.findall(declaradas.group(1) if declaradas else ""):
++        operaciones[tabla.lower()] = op.upper()
++    salida, paso = [], None
++    for linea in pre_sql.splitlines():
++        m = PASO_RE.match(linea.strip())
++        if m:
++            paso = m.group(1).upper()
++            continue
++        if paso not in ("VERIFICACION", "ORIGINAL"):
++            continue
++        s = linea.strip()
++        if not s or s.startswith("--") or not re.match(r"(?i)select\b", s) or re.search(r"(?i)\binto\b", s):
++            continue
++        tabla = re.search(r"(?i)\bfrom\s+([\w.#]+)", s)
++        op = operaciones.get(tabla.group(1).lower()) if tabla else None
++        salida.append("-- Espera: %s" % ("vacio" if op == "INSERT" else "filas"))
++        salida.append(s)
++    return "\n".join(salida)
++
++
++def verificar_pre(conectar, texto, tc, servidor_esperado, ejecutar_dml=False):
++    sys.path.insert(0, str(Path(__file__).resolve().parent))
++    import ejecutar_casos_qa as eq
++    pre = bloque_pre(texto, tc)
++    if pre is None:
++        return {"tc": tc, "estado": SIN_ANOTACION, "motivo": "el caso no trae bloque PRE", "sentencias": []}
++    convertido = pre_formato_c(pre, bloque_de(texto, tc))
++    pre = pre if convertido is None else convertido
++    if not pre.strip():
++        return {"tc": tc, "estado": NO_VERIFICABLE, "motivo": "el PRE no trae lecturas de VERIFICACION ni ORIGINAL",
++                "sentencias": []}
++    conn = conectar()
++    try:
++        servidor = (eq.escalar(eq.ejecutar_lote(conn, "SELECT @@servername")) or "").strip()
++        if not eq.servidor_permitido(servidor, servidor_esperado):
++            return {"tc": tc, "estado": "SERVIDOR_NO_PERMITIDO", "servidor": servidor, "sentencias": []}
++        res = evaluar_pre(eq.ejecutar_lote, conn, pre, ejecutar_dml=ejecutar_dml, prohibidas=eq.PROHIBIDAS_RE)
++        res["tc"] = tc
++        return res
++    finally:
++        try:
++            conn.close()
++        except Exception:  # noqa: BLE001 - cierre best-effort
++            pass
++
++
++# ── coherencia de la anotación `-- Espera:` con el caso (heurística, solo avisa) ──
++
++PALABRAS_AUSENCIA = re.compile(r"(?i)\b(inexistent\w*|no existe\w*|sin\s+(?:cuenta|fila|registro|dato)\w*|ausen\w*|no encontrad\w*)")
++
++
++def avisos_espera(texto):
++    """[aviso] de PRE sin `-- Espera:` o con una anotación que contradice el propósito del caso."""
++    avisos = []
++    for tc in bloques(texto):
++        bloque = bloque_de(texto, tc)
++        pre = bloque_pre(texto, tc)
++        if pre is None:
++            continue
++        if pre_formato_c(pre, bloque) is not None:
++            continue  # formato del agente 04: la intención se deduce de las operaciones de la tabla
++        espera = espera_de(pre)
++        if espera is None:
++            avisos.append("%s: el PRE no declara `-- Espera: filas|vacio`" % tc)
++            continue
++        titulo = bloque.splitlines()[0]
++        resultado = RESULTADO_RE.search(bloque)
++        resultado = resultado.group(0) if resultado else ""
++        ausencia = bool(PALABRAS_AUSENCIA.search(titulo))
++        exito = bool(re.search(r"RETURN\s+0\b", resultado))
++        if espera == "vacio" and exito and not ausencia:
++            avisos.append("%s: `Espera: vacio` en un caso de éxito (RETURN 0) cuyo título no habla de ausencia" % tc)
++        if espera == "filas" and ausencia:
++            avisos.append("%s: `Espera: filas` en un caso cuyo título habla de ausencia" % tc)
++    return avisos
++
++
++# ── línea de comandos ──
++
++def _leer(ruta):
++    return Path(ruta).read_text(encoding="utf-8")
++
++
++def _escribir(ruta, texto):
++    Path(ruta).write_text(texto, encoding="utf-8", newline="")
++
++
++def _json_safe(valor):
++    if isinstance(valor, (str, int, float, bool)) or valor is None:
++        return valor
++    if isinstance(valor, dict):
++        return {str(k): _json_safe(v) for k, v in valor.items()}
++    if isinstance(valor, (list, tuple)):
++        return [_json_safe(v) for v in valor]
++    return str(valor)
++
++
++def main(argv=None, conectar=None):
++    if hasattr(sys.stdout, "reconfigure"):
++        sys.stdout.reconfigure(encoding="utf-8")
++    p = argparse.ArgumentParser(description="Pasos deterministas del transformador de plantilla")
++    sub = p.add_subparsers(dest="comando", required=True)
++    for nombre in ("exec", "resultado", "limpiar", "codificacion", "cierre"):
++        s = sub.add_parser(nombre)
++        s.add_argument("--documento", required=True)
++    s = sub.choices["exec"]
++    s.add_argument("--tc", required=True)
++    s.add_argument("--servidor-esperado", required=True)
++    s = sub.choices["resultado"]
++    s.add_argument("--tc", required=True)
++    s.add_argument("--tipo", required=True, choices=("return", "msg", "error_hijo", "no_ejecutado"))
++    s.add_argument("--codigo")
++    s.add_argument("--descripcion", default="")
++    s.add_argument("--msg", help="n,level,state")
++    s.add_argument("--sp-hijo", default="")
++    s.add_argument("--mensaje", default="")
++    s.add_argument("--razon", default="")
++    s.add_argument("--evidencia", action="append", default=[])
++    s.add_argument("--reemplazar-esperado", action="store_true",
++                   help="reescribe **Resultado esperado:** (solo para documentos v1.0); por defecto el resultado "
++                        "va en la línea **Observado (agente 04):** y el esperado no se toca")
++    s.add_argument("--output", action="append", default=[], help="nombre=valor")
++    s = sub.add_parser("pre")
++    s.add_argument("--documento", required=True)
++    s.add_argument("--tc", required=True)
++    s.add_argument("--servidor-esperado", required=True)
++    s.add_argument("--ejecutar-dml", action="store_true",
++                   help="ejecuta también el INSERT/UPDATE/DELETE del PRE (fixture en SYBASE02); sin esto solo se leen los SELECT")
++    s = sub.add_parser("clasificar")
++    s.add_argument("--codigo", required=True, type=int)
++    s.add_argument("--servidor-esperado", default="")
++    args = p.parse_args(argv)
++
++    if args.comando == "clasificar":
++        info = clasificar_codigo(args.codigo)
++        if info["categoria"] == "APLICACION" and args.servidor_esperado:
++            sys.path.insert(0, str(Path(__file__).resolve().parent))
++            import ejecutar_casos_qa as eq
++            conn = (conectar or eq.conectar_sybase)()
++            try:
++                info["mensaje_catalogo"] = mensaje_catalogo(eq.ejecutar_lote, conn, args.codigo)
++            finally:
++                conn.close()
++        print(json.dumps(info, ensure_ascii=False, indent=2))
++        return 0
++
++    texto = _leer(args.documento)
++    if args.comando == "exec":
++        if conectar is None:
++            sys.path.insert(0, str(Path(__file__).resolve().parent))
++            import ejecutar_casos_qa as eq
++            conectar = eq.conectar_sybase
++        res = ejecutar_tc(conectar, texto, args.tc, args.servidor_esperado)
++        print(json.dumps(_json_safe(res), ensure_ascii=False, indent=2))
++        return 0 if res["estado"] == "EJECUTADO" else 1
++    if args.comando == "pre":
++        if conectar is None:
++            sys.path.insert(0, str(Path(__file__).resolve().parent))
++            import ejecutar_casos_qa as eq
++            conectar = eq.conectar_sybase
++        res = verificar_pre(conectar, texto, args.tc, args.servidor_esperado, ejecutar_dml=args.ejecutar_dml)
++        print(json.dumps(_json_safe(res), ensure_ascii=False, indent=2))
++        return 1 if res["estado"] in ESTADOS_MALOS + ("SERVIDOR_NO_PERMITIDO",) else 0
++    if args.comando == "resultado":
++        msg = tuple(int(x) for x in args.msg.split(",")) if args.msg else None
++        outputs = dict(o.split("=", 1) for o in args.output) or None
++        linea = linea_resultado(args.tipo, codigo=args.codigo, descripcion=args.descripcion, msg=msg,
++                                sp_hijo=args.sp_hijo, mensaje=args.mensaje, razon=args.razon,
++                                evidencias=args.evidencia, outputs=outputs)
++        poner = poner_resultado if args.reemplazar_esperado else poner_observado
++        _escribir(args.documento, poner(texto, args.tc, linea))
++        print(linea)
++        return 0
++    if args.comando == "limpiar":
++        nuevo, n = limpiar(texto)
++        if n:
++            _escribir(args.documento, nuevo)
++        print(json.dumps({"lineas_corregidas": n}))
++        return 0
++    if args.comando == "codificacion":
++        res = revisar_codificacion(Path(args.documento).read_bytes())
++        print(json.dumps(res, ensure_ascii=False, indent=2))
++        return 0 if res["ok"] else 1
++    if args.comando == "cierre":
++        problemas = revisar_cierre(texto)
++        print(json.dumps({"resumen": resumen(texto), "problemas": problemas, "advertencias": avisos_espera(texto)},
++                         ensure_ascii=False, indent=2))
++        return 0 if not problemas else 1
++    return 2
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/src/scripts/validate_external_tc.py b/src/scripts/validate_external_tc.py
+index 69b0339..5451dea 100644
+--- a/src/scripts/validate_external_tc.py
++++ b/src/scripts/validate_external_tc.py
+@@ -41,6 +41,10 @@ import os
+ import re
+ import subprocess
+ import tempfile
++try:
++    from dotenv import load_dotenv
++except ImportError:  # el validador no exige python-dotenv; sin el, solo usa el entorno ya cargado
++    load_dotenv = None
+ 
+ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+ PARSER = os.path.join(SCRIPT_DIR, 'parse_test_cases.py')
+@@ -56,6 +60,29 @@ DICCIONARIO_DUMMY = (
+ )
+ 
+ 
++# Subprocesos hijos (parser, discovery): UTF-8 en ambos extremos. Sin esto, en Windows la salida se decodifica
++# con cp1252 y un caracter fuera de ese juego deja stdout=None (TypeError al concatenar).
++_ENV_UTF8 = {**os.environ, 'PYTHONUTF8': '1'}
++
++
++def _ensure_sybase_env_from_root_env():
++    """Carga .env de la raiz y mapea DB_* -> SYBASE_* si SYBASE_* no estan definidas."""
++    project_root = os.path.dirname(SCRIPT_DIR)
++    if load_dotenv is not None:
++        load_dotenv(os.path.join(project_root, '.env'))
++
++    mappings = (
++        ('SYBASE_SERVER', 'DB_HOST'),
++        ('SYBASE_USER', 'DB_USER'),
++        ('SYBASE_PASS', 'DB_PASSWORD'),
++    )
++    for sybase_key, db_key in mappings:
++        if not os.getenv(sybase_key):
++            db_value = os.getenv(db_key)
++            if db_value:
++                os.environ[sybase_key] = db_value
++
++
+ # ==========================================================================
+ # Utilidades de estructura
+ # ==========================================================================
+@@ -120,6 +147,9 @@ RETURN_VAR = re.compile(r'RETURN\s+@')
+ # un RETURN de aplicacion). Exige los 3 campos numericos completos (mensaje/level/state); un "Msg"
+ # incompleto (falta Level o State) NO matchea -> sigue cayendo en RETURN_AUSENTE mas abajo.
+ SQL_EXCEPTION_PATTERN = re.compile(r'Msg\s+\d+\s*,\s*Level\s+\d+\s*,\s*State\s+\d+', re.IGNORECASE)
++# Caso no ejecutable tras el bucle de supuestos (etiqueta definida por el transformador de plantilla):
++# `No ejecutado — supuesto_controlado: <razon>`. No inventa retorno; exige razon no vacia.
++NO_EJECUTADO_PATTERN = re.compile(r'No ejecutado\s*[—–\-]\s*supuesto_controlado\s*:\s*[^\s`]+', re.IGNORECASE)
+ 
+ 
+ def validate(content):
+@@ -166,9 +196,9 @@ def validate(content):
+                 viol.append(dict(linea=res_lineno, tipo='RETURN_VARIABLE',
+                                  detalle=f"Resultado esperado usa una VARIABLE, no un codigo: '{res_txt.strip()[:60]}'",
+                                  ejemplo='**Resultado esperado:** `RETURN 0`  (el codigo numerico real del caso)'))
+-            elif not RETURN_NUM.search(res_txt) and not SQL_EXCEPTION_PATTERN.search(res_txt):
++            elif not RETURN_NUM.search(res_txt) and not SQL_EXCEPTION_PATTERN.search(res_txt) and not NO_EJECUTADO_PATTERN.search(res_txt):
+                 viol.append(dict(linea=res_lineno, tipo='RETURN_AUSENTE',
+-                                 detalle=f"Resultado esperado sin `RETURN <entero>` ni `Msg <n>, Level <n>, State <n>`: '{res_txt.strip()[:60]}'",
++                                 detalle=f"Resultado esperado sin `RETURN <entero>` ni `Msg <n>, Level <n>, State <n>` ni `No ejecutado — supuesto_controlado: <razon>`: '{res_txt.strip()[:60]}'",
+                                  ejemplo='**Resultado esperado:** `RETURN 41001`  o  **Resultado esperado:** `Msg 249, Level 16, State 1`'))
+ 
+     # --- filas de parametro sin negrita (fuera de fences) ---
+@@ -367,6 +397,10 @@ def scaffold(content, sp_name):
+ # Un SELECT del PRE de banco que solo devuelve el marcador "sin dato" no verifica nada real.
+ NO_DATA_MARKERS = ('SIN_PRECONDICION', 'SIN_EFECTO', 'SIN_DATO')
+ 
++# `-- Espera: vacio` declara que el PRE busca AUSENCIA a proposito (el transformador de plantilla lo escribe):
++# que no devuelva filas es el resultado correcto, no un dato faltante. Se trata como `no_data` (N/A en el 06).
++ESPERA_VACIO_RE = re.compile(r'(?im)^[ \t]*--[ \t]*Espera:[ \t]*vac[ií]o\b')
++
+ 
+ def _extract_pre_blocks(content):
+     """Devuelve [(tc_id, sql_pre_crudo), ...] leyendo el bloque PRE de cada TC del doc de banco."""
+@@ -474,6 +508,9 @@ def build_discovery_queries(content):
+             prosa = '\n'.join(l.strip().lstrip('-').strip() for l in sql.split('\n') if l.strip())
+             pendientes.append({'tc_id': tc_id, 'motivo': 'pre_solo_comentario', 'prosa': prosa})
+             continue
++        if ESPERA_VACIO_RE.search(sql):
++            no_data.append({'tc_id': tc_id, 'motivo': 'espera_vacio'})
++            continue
+         if any(mk in cuerpo.upper() for mk in NO_DATA_MARKERS):
+             no_data.append({'tc_id': tc_id, 'motivo': 'marcador_sin_dato'})
+             continue
+@@ -562,6 +599,7 @@ def run_discovery(content, sp_name, database, out_dir):
+     WARN (no bloquea). Los PRE en prosa/vacio quedan como `pendientes` para el agente-02.
+     """
+     import json as _json
++    _ensure_sybase_env_from_root_env()
+     queries, no_data, pendientes = build_discovery_queries(content)
+     q_path = os.path.join(out_dir, 'discovery_queries.json')
+     os.makedirs(out_dir, exist_ok=True)
+@@ -594,6 +632,7 @@ def run_discovery(content, sp_name, database, out_dir):
+             [sys.executable, discover, '--queries', q_path, '--sp-name', sp_name,
+              '--database', database, '--output', out_dir],
+             capture_output=True, text=True, timeout=300,
++            encoding='utf-8', errors='replace', env=_ENV_UTF8,
+         )
+     except Exception as e:  # noqa: BLE001
+         return False, f'ERROR ejecutando discover_data.py: {e}', len(pendientes)
+@@ -626,6 +665,7 @@ def run_parser_dry(md_content):
+             r = subprocess.run(
+                 [sys.executable, PARSER, md_path],
+                 cwd=tmp, capture_output=True, text=True, timeout=120,
++                encoding='utf-8', errors='replace', env=_ENV_UTF8,
+             )
+         except Exception as e:  # noqa: BLE001 - reporte de fallo del subproceso
+             return False, 0, 0, f'ERROR ejecutando parser: {e}'

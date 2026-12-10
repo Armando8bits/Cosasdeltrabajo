@@ -23,3 +23,7 @@ No se incluyen: `validate_external_tc copy.py` (duplicado) ni el agente de `otro
 Pendiente de probar en el trabajo: `clasificar` asume columnas `numero` y `mensaje` en `cobis..cl_errores`, y `exec` contra SYBASE02.
 
 Prueba (desde el repo del trabajo, con todos los scripts): `cd src/scripts && python -X utf8 -m pytest test_transformar_tc.py`
+
+## Rama `integracion-agente4-C`
+
+Integración del agente 04 con `main` del trabajo (agente oficial = el de `agente-qa-auto-04`, con `correr_agente_04.py`). Informe detallado: [docs/informe-integracion-agente4-C.md](docs/informe-integracion-agente4-C.md). Parche completo contra `main` del trabajo: `parches/integracion-agente4-C.patch`.

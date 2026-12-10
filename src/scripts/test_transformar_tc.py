@@ -360,6 +360,140 @@ class AvisosEsperaTest(unittest.TestCase):
         self.assertTrue(any(a.startswith("TC02") and "Espera: filas" in a for a in t.avisos_espera(doc)))
 
 
+DOC_C = """# Casos de Prueba - SP `sp_x`
+
+### TC01 — Alta
+
+**Tablas afectadas:** db..t_alta (INSERT), db..t_cfg (SELECT), db..t_mod (UPDATE)
+**Resultado esperado:** `RETURN 0`
+
+**PRE — Estado requerido en BD:**
+
+```sql
+-- PASO: VERIFICACION
+-- NO_APLICA: la ficha no trae verificaciones ejecutables
+-- PASO: ORIGINAL
+SELECT * FROM db..t_alta WHERE id = 9
+SELECT * FROM db..t_cfg WHERE k = 1
+SELECT * FROM db..t_mod WHERE id = 3
+-- respaldo
+SELECT * INTO #o1 FROM db..t_alta WHERE id = 9
+-- PASO: TRANSACCION
+SELECT CASE WHEN @@trancount = 0 THEN 'CUMPLE' ELSE 'NO_CUMPLE' END AS chk_trancount_inicial
+BEGIN TRAN caso_qa
+-- PASO: PREPARACION
+-- POR_PREPARAR: FALTA_PARAMETRO @i_x
+```
+
+**POST — Validaciones en BD:**
+
+```sql
+SELECT 1
+```
+"""
+
+
+class FormatoAgente04Test(unittest.TestCase):
+    def test_solo_evalua_las_lecturas_de_original_y_deduce_la_intencion(self):
+        pre = t.pre_formato_c(t.bloque_pre(DOC_C, "TC01"), t.bloque_de(DOC_C, "TC01"))
+        sentencias = t.sentencias_pre(pre)
+        self.assertEqual([("SELECT", "vacio"), ("SELECT", "filas"), ("SELECT", "filas")],
+                         [(v, e) for v, _, e in sentencias])
+        self.assertNotIn("INTO", pre)
+        self.assertNotIn("trancount", pre)
+
+    def test_un_pre_sin_formato_del_agente_04_no_se_toca(self):
+        self.assertIsNone(t.pre_formato_c("SELECT 1", ""))
+
+    def test_no_avisa_por_falta_de_espera_en_ese_formato(self):
+        self.assertEqual([], t.avisos_espera(DOC_C))
+
+    def test_pre_detecta_vacio_accidental_y_colision(self):
+        def lote(filas_por_tabla):
+            def f(conn, sql):
+                for tabla, filas in filas_por_tabla.items():
+                    if tabla in sql:
+                        return {"errores": [], "mensajes": [], "resultados": [{"cols": ["a"], "filas": filas}], "updates": []}
+                return {"errores": [], "mensajes": [], "resultados": [{"cols": ["a"], "filas": []}], "updates": []}
+            return f
+        pre = t.pre_formato_c(t.bloque_pre(DOC_C, "TC01"), t.bloque_de(DOC_C, "TC01"))
+        ok = t.evaluar_pre(lote({"t_cfg": [(1,)], "t_mod": [(3,)]}), None, pre)
+        self.assertEqual(t.OK, ok["estado"])
+        colision = t.evaluar_pre(lote({"t_alta": [(9,)], "t_cfg": [(1,)], "t_mod": [(3,)]}), None, pre)
+        self.assertEqual(t.CON_FILAS_INESPERADAS, colision["estado"])
+        accidente = t.evaluar_pre(lote({"t_cfg": [(1,)]}), None, pre)
+        self.assertEqual(t.VACIO_ACCIDENTAL, accidente["estado"])
+
+
+class BordesAgente04Test(unittest.TestCase):
+    def _lote(self, resultado):
+        return lambda conn, sql: resultado
+
+    def test_observado_exige_caso_existente_y_linea_de_esperado(self):
+        with self.assertRaises(ValueError):
+            t.poner_observado(DOC, "TC99", "**Resultado esperado:** `RETURN 0`")
+        sin_esperado = DOC_C.replace("**Resultado esperado:** `RETURN 0`\n", "")
+        with self.assertRaises(ValueError):
+            t.poner_observado(sin_esperado, "TC01", "**Resultado esperado:** `RETURN 0`")
+
+    def test_observado_de_cada_tipo_se_cuenta_en_el_resumen(self):
+        doc = DOC_C
+        doc = t.poner_observado(doc, "TC01", t.linea_resultado("msg", msg=(546, 16, 0)))
+        self.assertEqual(1, t.resumen(doc)["msg"])
+        doc = t.poner_observado(doc, "TC01", t.linea_resultado("error_hijo", sp_hijo="sp_h", mensaje="m"))
+        self.assertEqual({"msg": 0, "error_hijo": 1}, {k: t.resumen(doc)[k] for k in ("msg", "error_hijo")})
+        self.assertEqual(1, doc.count("**Observado (agente 04):**"))
+
+    def test_tabla_no_declarada_o_sin_operacion_espera_filas(self):
+        doc = DOC_C.replace("**Tablas afectadas:** db..t_alta (INSERT), db..t_cfg (SELECT), db..t_mod (UPDATE)",
+                            "**Tablas afectadas:** ninguna")
+        pre = t.pre_formato_c(t.bloque_pre(doc, "TC01"), t.bloque_de(doc, "TC01"))
+        self.assertEqual(["filas"] * 3, [e for _, _, e in t.sentencias_pre(pre)])
+
+    def test_operacion_en_minusculas_y_prefijo_de_base(self):
+        doc = DOC_C.replace("db..t_alta (INSERT)", "db..T_ALTA (insert)")
+        pre = t.pre_formato_c(t.bloque_pre(doc, "TC01"), t.bloque_de(doc, "TC01"))
+        self.assertEqual("vacio", t.sentencias_pre(pre)[0][2])
+
+    def test_pre_sin_lecturas_no_es_verificable(self):
+        doc = DOC_C.replace("SELECT * FROM db..t_alta WHERE id = 9\n", "").replace(
+            "SELECT * FROM db..t_cfg WHERE k = 1\n", "").replace("SELECT * FROM db..t_mod WHERE id = 3\n", "")
+        res = t.verificar_pre(lambda: (_ for _ in ()).throw(AssertionError("no debe conectar")), doc, "TC01", "SYBASE02")
+        self.assertEqual(t.NO_VERIFICABLE, res["estado"])
+
+    def test_error_sql_en_una_lectura_se_informa(self):
+        pre = t.pre_formato_c(t.bloque_pre(DOC_C, "TC01"), t.bloque_de(DOC_C, "TC01"))
+        res = t.evaluar_pre(self._lote({"errores": [1], "mensajes": [{"texto": "Msg 208"}], "resultados": [], "updates": []}),
+                            None, pre)
+        self.assertEqual(t.ERROR_SQL, res["estado"])
+
+    def test_servidor_distinto_de_desarrollo_se_rechaza_sin_ejecutar_el_pre(self):
+        ejecutadas = []
+
+        class Conn:
+            def close(self):
+                pass
+
+        import ejecutar_casos_qa as eq
+        original = eq.ejecutar_lote
+        eq.ejecutar_lote = lambda conn, sql: (ejecutadas.append(sql) or {"errores": [], "mensajes": [],
+                                                                         "resultados": [{"cols": ["s"], "filas": [("SYBASE01",)]}],
+                                                                         "updates": []})
+        try:
+            res = t.verificar_pre(lambda: Conn(), DOC_C, "TC01", "SYBASE02")
+        finally:
+            eq.ejecutar_lote = original
+        self.assertEqual("SERVIDOR_NO_PERMITIDO", res["estado"])
+        self.assertEqual(1, len(ejecutadas))  # solo la consulta del nombre del servidor
+
+    def test_cli_resultado_con_caso_inexistente_falla(self):
+        with TemporaryDirectory() as d:
+            ruta = Path(d) / "doc.md"
+            ruta.write_text(DOC_C, encoding="utf-8")
+            with self.assertRaises(ValueError):
+                t.main(["resultado", "--documento", str(ruta), "--tc", "TC99", "--tipo", "return", "--codigo", "0"])
+
+
 class CliTest(unittest.TestCase):
     def test_limpiar_y_resultado_sobre_archivo(self):
         with TemporaryDirectory() as d:
@@ -371,7 +505,32 @@ class CliTest(unittest.TestCase):
                                          "--codigo", "0"]), 0)
             texto = ruta.read_text(encoding="utf-8")
             self.assertNotIn("NULL OUTPUT", texto)
-            self.assertIn("`RETURN 0`", texto)
+            self.assertIn("**Observado (agente 04):** `RETURN 0`", texto)
+
+    def test_resumen_cuenta_lo_observado(self):
+        antes = t.resumen(DOC)
+        nuevo = t.poner_observado(DOC, "TC01", t.linea_resultado("no_ejecutado", razon="sin dato"))
+        despues = t.resumen(nuevo)
+        self.assertEqual(antes["total"], despues["total"])
+        self.assertEqual(antes["no_ejecutado"] + 1, despues["no_ejecutado"])
+
+    def test_resultado_no_reescribe_el_esperado_salvo_que_se_pida(self):
+        esperado = [l for l in DOC.splitlines() if l.startswith("**Resultado esperado:**")]
+        with TemporaryDirectory() as d:
+            ruta = Path(d) / "doc.md"
+            ruta.write_text(DOC, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                for codigo in ("0", "5"):  # repetir actualiza la misma línea, no la duplica
+                    t.main(["resultado", "--documento", str(ruta), "--tc", "TC01", "--tipo", "return", "--codigo", codigo])
+            texto = ruta.read_text(encoding="utf-8")
+            self.assertEqual(1, texto.count("**Observado (agente 04):**"))
+            self.assertIn("`RETURN 5`", texto)
+            for linea in esperado:
+                self.assertIn(linea, texto)
+            with contextlib.redirect_stdout(io.StringIO()):
+                t.main(["resultado", "--documento", str(ruta), "--tc", "TC01", "--tipo", "return", "--codigo", "7",
+                        "--reemplazar-esperado"])
+            self.assertIn("**Resultado esperado:** `RETURN 7`", ruta.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

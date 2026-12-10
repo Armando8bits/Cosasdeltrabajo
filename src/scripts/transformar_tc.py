@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Pasos deterministas del transformador de plantilla (agente transformador-plantilla-sp).
+"""Pasos deterministas del agente 04 (agente-qa-auto-04-transformador-plantilla-sp).
 
 Sirve a cualquier SP: no guarda códigos, tablas ni mensajes de un procedimiento concreto. Los mensajes de
 aplicación se leen de cobis..cl_errores (fuente de verdad); aquí solo hay categorías de error nativas de Sybase.
@@ -188,6 +188,29 @@ def poner_resultado(texto, tc, linea):
     return texto[:inicio] + RESULTADO_RE.sub(lambda _m: linea, bloque, count=1) + texto[fin:]
 
 
+OBSERVADO_PREFIJO = "**Observado (agente 04):** "
+
+
+def poner_observado(texto, tc, linea):
+    """Deja lo observado en su propia línea, justo debajo de **Resultado esperado:**, sin tocar el esperado
+    (en el flujo QA_MANUAL el esperado nunca se reescribe para que coincida con lo observado)."""
+    pos = bloques(texto).get(tc)
+    if pos is None:
+        raise ValueError("el documento no tiene el caso %s" % tc)
+    inicio, fin = pos
+    bloque = texto[inicio:fin]
+    m = RESULTADO_RE.search(bloque)
+    if not m:
+        raise ValueError("el caso %s no trae la línea **Resultado esperado:**" % tc)
+    observado = OBSERVADO_PREFIJO + linea.split("** ", 1)[1] if "** " in linea else OBSERVADO_PREFIJO + linea
+    previa = re.compile(r"^" + re.escape(OBSERVADO_PREFIJO) + r".*$", re.MULTILINE)
+    if previa.search(bloque):
+        bloque = previa.sub(lambda _m: observado, bloque, count=1)
+    else:
+        bloque = bloque[:m.end()] + "\n" + observado + bloque[m.end():]
+    return texto[:inicio] + bloque + texto[fin:]
+
+
 # ── cierre ──
 
 def revisar_cierre(texto, ruta_src=SRC):
@@ -214,11 +237,14 @@ def revisar_cierre(texto, ruta_src=SRC):
 
 
 def resumen(texto):
-    """Conteo de casos por tipo de resultado esperado."""
+    """Conteo de casos por tipo de resultado: el de la línea **Observado (agente 04):** si el agente ya resolvió el
+    caso; si no, el de **Resultado esperado:**."""
     conteo = {"total": 0, "return": 0, "msg": 0, "error_hijo": 0, "no_ejecutado": 0, "sin_resultado": 0}
     for tc in bloques(texto):
         conteo["total"] += 1
-        m = RESULTADO_RE.search(bloque_de(texto, tc))
+        bloque = bloque_de(texto, tc)
+        m = (re.search(r"^" + re.escape(OBSERVADO_PREFIJO) + r".*$", bloque, re.MULTILINE)
+             or RESULTADO_RE.search(bloque))
         linea = m.group(0) if m else ""
         if "No ejecutado" in linea:
             conteo["no_ejecutado"] += 1
@@ -432,12 +458,54 @@ def evaluar_pre(ejecutar_lote, conn, pre_sql, ejecutar_dml=False, prohibidas=Non
     return salida
 
 
+# ── PRE del formato QA_MANUAL del agente 04 (PASO: VERIFICACION / ORIGINAL / PREPARACION / TRANSACCION) ──
+
+PASO_RE = re.compile(r"^--\s*PASO:\s*(\w+)", re.IGNORECASE)
+OPERACION_TABLA_RE = re.compile(r"([\w.]+)\s*\((INSERT|UPDATE|DELETE|SELECT)\)", re.IGNORECASE)
+
+
+def pre_formato_c(pre_sql, bloque):
+    """Convierte el PRE generado por el agente 04 en un PRE con `-- Espera:`, o None si no tiene ese formato.
+
+    Solo se evalúan las lecturas de `-- PASO: VERIFICACION` y `-- PASO: ORIGINAL` (SELECT sin INTO). El respaldo,
+    la transacción y la preparación los ejecuta el script del documento y no se tocan aquí. La intención se deduce
+    de la operación que el caso declara sobre cada tabla en **Tablas afectadas:** (INSERT: la fila no debe existir;
+    UPDATE, DELETE y SELECT: debe existir), de modo que no hace falta anotarla a mano."""
+    if not re.search(r"(?im)^--\s*PASO:\s*ORIGINAL", pre_sql or ""):
+        return None
+    operaciones = {}
+    declaradas = re.search(r"\*\*Tablas afectadas:\*\*(.*)", bloque or "")
+    for tabla, op in OPERACION_TABLA_RE.findall(declaradas.group(1) if declaradas else ""):
+        operaciones[tabla.lower()] = op.upper()
+    salida, paso = [], None
+    for linea in pre_sql.splitlines():
+        m = PASO_RE.match(linea.strip())
+        if m:
+            paso = m.group(1).upper()
+            continue
+        if paso not in ("VERIFICACION", "ORIGINAL"):
+            continue
+        s = linea.strip()
+        if not s or s.startswith("--") or not re.match(r"(?i)select\b", s) or re.search(r"(?i)\binto\b", s):
+            continue
+        tabla = re.search(r"(?i)\bfrom\s+([\w.#]+)", s)
+        op = operaciones.get(tabla.group(1).lower()) if tabla else None
+        salida.append("-- Espera: %s" % ("vacio" if op == "INSERT" else "filas"))
+        salida.append(s)
+    return "\n".join(salida)
+
+
 def verificar_pre(conectar, texto, tc, servidor_esperado, ejecutar_dml=False):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import ejecutar_casos_qa as eq
     pre = bloque_pre(texto, tc)
     if pre is None:
         return {"tc": tc, "estado": SIN_ANOTACION, "motivo": "el caso no trae bloque PRE", "sentencias": []}
+    convertido = pre_formato_c(pre, bloque_de(texto, tc))
+    pre = pre if convertido is None else convertido
+    if not pre.strip():
+        return {"tc": tc, "estado": NO_VERIFICABLE, "motivo": "el PRE no trae lecturas de VERIFICACION ni ORIGINAL",
+                "sentencias": []}
     conn = conectar()
     try:
         servidor = (eq.escalar(eq.ejecutar_lote(conn, "SELECT @@servername")) or "").strip()
@@ -466,6 +534,8 @@ def avisos_espera(texto):
         pre = bloque_pre(texto, tc)
         if pre is None:
             continue
+        if pre_formato_c(pre, bloque) is not None:
+            continue  # formato del agente 04: la intención se deduce de las operaciones de la tabla
         espera = espera_de(pre)
         if espera is None:
             avisos.append("%s: el PRE no declara `-- Espera: filas|vacio`" % tc)
@@ -523,6 +593,9 @@ def main(argv=None, conectar=None):
     s.add_argument("--mensaje", default="")
     s.add_argument("--razon", default="")
     s.add_argument("--evidencia", action="append", default=[])
+    s.add_argument("--reemplazar-esperado", action="store_true",
+                   help="reescribe **Resultado esperado:** (solo para documentos v1.0); por defecto el resultado "
+                        "va en la línea **Observado (agente 04):** y el esperado no se toca")
     s.add_argument("--output", action="append", default=[], help="nombre=valor")
     s = sub.add_parser("pre")
     s.add_argument("--documento", required=True)
@@ -571,7 +644,8 @@ def main(argv=None, conectar=None):
         linea = linea_resultado(args.tipo, codigo=args.codigo, descripcion=args.descripcion, msg=msg,
                                 sp_hijo=args.sp_hijo, mensaje=args.mensaje, razon=args.razon,
                                 evidencias=args.evidencia, outputs=outputs)
-        _escribir(args.documento, poner_resultado(texto, args.tc, linea))
+        poner = poner_resultado if args.reemplazar_esperado else poner_observado
+        _escribir(args.documento, poner(texto, args.tc, linea))
         print(linea)
         return 0
     if args.comando == "limpiar":
