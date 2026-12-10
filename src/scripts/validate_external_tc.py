@@ -60,6 +60,11 @@ DICCIONARIO_DUMMY = (
 )
 
 
+# Subprocesos hijos (parser, discovery): UTF-8 en ambos extremos. Sin esto, en Windows la salida se decodifica
+# con cp1252 y un caracter fuera de ese juego deja stdout=None (TypeError al concatenar).
+_ENV_UTF8 = {**os.environ, 'PYTHONUTF8': '1'}
+
+
 def _ensure_sybase_env_from_root_env():
     """Carga .env de la raiz y mapea DB_* -> SYBASE_* si SYBASE_* no estan definidas."""
     project_root = os.path.dirname(SCRIPT_DIR)
@@ -620,6 +625,7 @@ def run_discovery(content, sp_name, database, out_dir):
             [sys.executable, discover, '--queries', q_path, '--sp-name', sp_name,
              '--database', database, '--output', out_dir],
             capture_output=True, text=True, timeout=300,
+            encoding='utf-8', errors='replace', env=_ENV_UTF8,
         )
     except Exception as e:  # noqa: BLE001
         return False, f'ERROR ejecutando discover_data.py: {e}', len(pendientes)
@@ -652,6 +658,7 @@ def run_parser_dry(md_content):
             r = subprocess.run(
                 [sys.executable, PARSER, md_path],
                 cwd=tmp, capture_output=True, text=True, timeout=120,
+                encoding='utf-8', errors='replace', env=_ENV_UTF8,
             )
         except Exception as e:  # noqa: BLE001 - reporte de fallo del subproceso
             return False, 0, 0, f'ERROR ejecutando parser: {e}'

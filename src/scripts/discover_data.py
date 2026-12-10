@@ -73,72 +73,102 @@ for _p in _wrapper_paths:
         break
 sys.path.insert(0, SCRIPT_DIR)
 
+class ConexionJdbc:
+    """Adaptador JDBC con la misma interfaz que SybaseTsqlConnection (connect/execute_query/close).
+
+    Se usa cuando el wrapper tsql no es utilizable (p. ej. Windows nativo, sin fcntl/pty). El wrapper
+    original abre `tsql ... -D <database>`: la sesion nace posicionada en la base indicada. Aqui se
+    replica: tras conectar se fija la base con setCatalog() y se VERIFICA con db_name(). Si no se puede
+    fijar o no coincide, connect() devuelve False (falla cerrada): una base equivocada daria falsos
+    "sin dato" en consultas sin prefijo `db..`.
+
+    Servidor, usuario y contrasena los toma config.coneccion desde el .env; los argumentos server/user/
+    password se aceptan por compatibilidad y se ignoran (nunca viajan en una linea de comandos).
+    """
+
+    def __init__(self, server: str, user: str, password: str, database: str = 'master'):
+        self.server = server
+        self.user = user
+        self.password = password
+        self.database = database
+        self._conn = None
+
+    def _cerrar(self):
+        if self._conn:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+        self._conn = None
+
+    @staticmethod
+    def _base_activa(conn):
+        cursor = conn.cursor()
+        try:
+            cursor.execute('SELECT db_name()')
+            fila = cursor.fetchone()
+            return str(fila[0]).strip() if fila and fila[0] is not None else ''
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
+    def connect(self):
+        try:
+            src_root = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))  # .../src (contiene config/)
+            if src_root not in sys.path:
+                sys.path.insert(0, src_root)
+            from config.coneccion import get_connection  # el .env se carga al importar
+            self._conn = get_connection()
+            if self.database:
+                self._conn.jconn.setCatalog(self.database)
+                activa = self._base_activa(self._conn)
+                if activa.lower() != str(self.database).strip().lower():
+                    print(f"ERROR: no se pudo fijar la base '{self.database}' (activa: '{activa}')")
+                    self._cerrar()
+                    return False
+            return True
+        except Exception as e:
+            print(f"ERROR: no se pudo fijar la base '{self.database}': {e}")
+            self._cerrar()
+            return False
+
+    def execute_query(self, query):
+        def _to_native(value):
+            if value is None or isinstance(value, (bool, int, float, str)):
+                return value
+            if isinstance(value, bytes):
+                return value.decode('utf-8', errors='replace')
+            return str(value)
+
+        if not self._conn:
+            return [{'_error': 'JDBC connection not available'}]
+        cursor = self._conn.cursor()
+        try:
+            cursor.execute(query)
+            rows = cursor.fetchall()
+            colnames = [str(d[0]) for d in (cursor.description or [])]
+            if not colnames:
+                return []
+            return [{colnames[i]: _to_native(row[i]) for i in range(len(colnames))} for row in rows]
+        except Exception as e:
+            return [{'_error': str(e), 'engine_exception': {'message': str(e)}}]
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
+    def close(self):
+        self._cerrar()
+
+
 try:
     from sybase_tsql_wrapper import SybaseTsqlConnection
 except Exception:
-    # Fallback Windows-friendly: usa JDBC del proyecto cuando el wrapper tsql no es usable.
-    PROJECT_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, '..'))
-    SRC_ROOT = os.path.join(PROJECT_ROOT, 'src')
-    if SRC_ROOT not in sys.path:
-        sys.path.insert(0, SRC_ROOT)
-    from config.coneccion import get_connection  # noqa: E402
-
-    class SybaseTsqlConnection:  # noqa: D401 - conserva interfaz usada por el flujo legacy
-        """Adapter compatible con execute_query/connect/close usando JDBC."""
-
-        def __init__(self, server: str, user: str, password: str, database: str = 'master'):
-            self.server = server
-            self.user = user
-            self.password = password
-            self.database = database
-            self._conn = None
-
-        def connect(self):
-            try:
-                # El conector JDBC del repositorio toma credenciales desde .env.
-                self._conn = get_connection()
-                return True
-            except Exception:
-                self._conn = None
-                return False
-
-        def execute_query(self, query):
-            def _to_native(value):
-                if value is None or isinstance(value, (bool, int, float, str)):
-                    return value
-                if isinstance(value, bytes):
-                    return value.decode('utf-8', errors='replace')
-                return str(value)
-
-            if not self._conn:
-                return [{'_error': 'JDBC connection not available'}]
-            cursor = self._conn.cursor()
-            try:
-                cursor.execute(query)
-                rows = cursor.fetchall()
-                colnames = [str(d[0]) for d in (cursor.description or [])]
-                if not colnames:
-                    return []
-                normalized = []
-                for row in rows:
-                    normalized.append({
-                        colnames[i]: _to_native(row[i]) for i in range(len(colnames))
-                    })
-                return normalized
-            except Exception as e:
-                return [{'_error': str(e), 'engine_exception': {'message': str(e)}}]
-            finally:
-                try:
-                    cursor.close()
-                except Exception:
-                    pass
-
-        def close(self):
-            if self._conn:
-                try:
-                    self._conn.close()
-                except Exception:
-                    pass
+    # Windows nativo (sin fcntl/pty) u otro entorno donde el wrapper tsql no es usable.
+    SybaseTsqlConnection = ConexionJdbc
 
 import sql_readonly_guard
 

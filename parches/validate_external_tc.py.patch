@@ -11,10 +11,15 @@
  
  SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
  PARSER = os.path.join(SCRIPT_DIR, 'parse_test_cases.py')
-@@ -56,6 +60,24 @@
+@@ -56,6 +60,29 @@
  )
  
  
++# Subprocesos hijos (parser, discovery): UTF-8 en ambos extremos. Sin esto, en Windows la salida se decodifica
++# con cp1252 y un caracter fuera de ese juego deja stdout=None (TypeError al concatenar).
++_ENV_UTF8 = {**os.environ, 'PYTHONUTF8': '1'}
++
++
 +def _ensure_sybase_env_from_root_env():
 +    """Carga .env de la raiz y mapea DB_* -> SYBASE_* si SYBASE_* no estan definidas."""
 +    project_root = os.path.dirname(SCRIPT_DIR)
@@ -36,7 +41,7 @@
  # ==========================================================================
  # Utilidades de estructura
  # ==========================================================================
-@@ -120,6 +142,9 @@
+@@ -120,6 +147,9 @@
  # un RETURN de aplicacion). Exige los 3 campos numericos completos (mensaje/level/state); un "Msg"
  # incompleto (falta Level o State) NO matchea -> sigue cayendo en RETURN_AUSENTE mas abajo.
  SQL_EXCEPTION_PATTERN = re.compile(r'Msg\s+\d+\s*,\s*Level\s+\d+\s*,\s*State\s+\d+', re.IGNORECASE)
@@ -46,7 +51,7 @@
  
  
  def validate(content):
-@@ -166,9 +191,9 @@
+@@ -166,9 +196,9 @@
                  viol.append(dict(linea=res_lineno, tipo='RETURN_VARIABLE',
                                   detalle=f"Resultado esperado usa una VARIABLE, no un codigo: '{res_txt.strip()[:60]}'",
                                   ejemplo='**Resultado esperado:** `RETURN 0`  (el codigo numerico real del caso)'))
@@ -58,7 +63,7 @@
                                   ejemplo='**Resultado esperado:** `RETURN 41001`  o  **Resultado esperado:** `Msg 249, Level 16, State 1`'))
  
      # --- filas de parametro sin negrita (fuera de fences) ---
-@@ -562,6 +587,7 @@
+@@ -562,6 +592,7 @@
      WARN (no bloquea). Los PRE en prosa/vacio quedan como `pendientes` para el agente-02.
      """
      import json as _json
@@ -66,3 +71,19 @@
      queries, no_data, pendientes = build_discovery_queries(content)
      q_path = os.path.join(out_dir, 'discovery_queries.json')
      os.makedirs(out_dir, exist_ok=True)
+@@ -594,6 +625,7 @@
+             [sys.executable, discover, '--queries', q_path, '--sp-name', sp_name,
+              '--database', database, '--output', out_dir],
+             capture_output=True, text=True, timeout=300,
++            encoding='utf-8', errors='replace', env=_ENV_UTF8,
+         )
+     except Exception as e:  # noqa: BLE001
+         return False, f'ERROR ejecutando discover_data.py: {e}', len(pendientes)
+@@ -626,6 +658,7 @@
+             r = subprocess.run(
+                 [sys.executable, PARSER, md_path],
+                 cwd=tmp, capture_output=True, text=True, timeout=120,
++                encoding='utf-8', errors='replace', env=_ENV_UTF8,
+             )
+         except Exception as e:  # noqa: BLE001 - reporte de fallo del subproceso
+             return False, 0, 0, f'ERROR ejecutando parser: {e}'

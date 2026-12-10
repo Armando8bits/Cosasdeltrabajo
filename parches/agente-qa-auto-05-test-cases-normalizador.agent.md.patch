@@ -1,0 +1,89 @@
+--- a/.github/agents/agente-qa-auto-05-test-cases-normalizador.agent.md
++++ b/.github/agents/agente-qa-auto-05-test-cases-normalizador.agent.md
+@@ -57,7 +57,8 @@
+ 
+ El único archivo que el agente puede producir indirectamente es
+ `./insumos/<sp_name>/auto/qa_casos_prueba.md`, junto con `discovery_queries.json` y
+-`data_discovery.json` cuando el discovery sea compatible con el entorno.
++`data_discovery.json` cuando se ejecuta el discovery (por defecto; solo se omiten con
++`--skip-discovery` o si el discovery no se completa).
+ 
+ ## Configuración de Sybase local
+ 
+@@ -86,16 +87,25 @@
+ 
+ ### Compatibilidad del discovery
+ 
+-El script `validate_external_tc.py` no usa `config.coneccion.get_connection()`: su paso 4 depende
+-de `discover_data.py` y del wrapper POSIX `sybase_tsql_wrapper.py`, que espera `SYBASE_SERVER`,
+-`SYBASE_USER`, `SYBASE_PASS` y usa `fcntl`/`pty`. Por tanto, la conexión JDBC de `src` sirve para
+-el preflight local, pero no debe confundirse con la conexión del discovery legado.
+-
+-- En Windows nativo, ejecutar la validación con `--skip-discovery` después del preflight JDBC y
+-  reportar `DISCOVERY: OMITIDO (el wrapper legado no usa JDBC)`.
+-- Solo ejecutar el discovery legado dentro de Linux/macOS/WSL si están configuradas sus variables
+-  `SYBASE_*` y su wrapper puede conectarse. No copiar `DB_PASSWORD` a una línea de comando ni
+-  convertir automáticamente las credenciales JDBC a otro formato.
++El paso 4 de `validate_external_tc.py` (discovery) usa `discover_data.py`, que elige la conexión según
++el sistema:
++
++- **Linux/macOS/WSL:** wrapper `sybase_tsql_wrapper.py` (`tsql`, `fcntl`/`pty`), con `SYBASE_SERVER`,
++  `SYBASE_USER` y `SYBASE_PASS`.
++- **Windows nativo:** como el wrapper no es utilizable, `discover_data.py` usa la conexión JDBC de
++  `config.coneccion` (variables `DB_*` del `.env`). El validador copia `DB_*` a `SYBASE_*` **solo en el
++  entorno de su propio proceso** para cumplir la precondición del script. La sesión se posiciona en la
++  base indicada por `--database` (la de `**Base de datos:**` del documento) y se verifica con
++  `db_name()`: si no se puede fijar o no coincide, el discovery falla cerrado y no escribe
++  `data_discovery.json`.
++
++Reglas:
++- **Por defecto ejecutar el discovery, en cualquier sistema.** Antes, confirmar con el preflight que
++  `DB_HOST` del `.env` apunta al ambiente de pruebas.
++- Si el resultado dice `discovery NO completado` o `ERROR`, repetir con `--skip-discovery` y reportar
++  `DISCOVERY: OMITIDO (<motivo exacto>)`.
++- Nunca pasar `DB_PASSWORD` (ni ninguna contraseña) en una línea de comando ni escribirla en logs o en el
++  reporte. El mapeo `DB_*` → `SYBASE_*` en memoria del proceso está permitido; no se persiste ni se imprime.
+ 
+ ## Cómo invocar
+ 
+@@ -123,22 +133,20 @@
+ 
+ ### Paso 2 — Ejecutar el validador/scaffolder (en terminal)
+ 
+-**Conexión:** ejecutar primero el preflight JDBC descrito arriba. Para la validación de formato no
+-se requiere una conexión activa. Si se ejecuta el discovery legado en WSL, leer únicamente sus
+-variables `SYBASE_SERVER`, `SYBASE_USER`, `SYBASE_PASS` del entorno de WSL; no usar ni exponer
+-`DB_PASSWORD`.
++**Conexión:** ejecutar primero el preflight JDBC descrito arriba. La validación de formato no
++requiere conexión; el discovery sí (ver "Compatibilidad del discovery"). En Linux/macOS/WSL el discovery
++lee `SYBASE_SERVER`, `SYBASE_USER`, `SYBASE_PASS` del entorno; no usar ni exponer `DB_PASSWORD`.
+ 
+-Comando (Linux/macOS/WSL):
++Comando (Linux/macOS/WSL; en Windows usar `python -X utf8` en lugar de `python3`):
+ ```bash
+-python3 ./src/scripts/validate_external_tc.py \
+-  "./insumos/<sp_name>/entregable/<archivo>.md" \
+-  --out "./insumos/<sp_name>/auto/qa_casos_prueba.md" \
+-  --sp "<sp_name>" --skip-discovery
++python3 ./src/scripts/validate_external_tc.py   "./insumos/<sp_name>/entregable/<archivo>.md"   --out "./insumos/<sp_name>/auto/qa_casos_prueba.md"   --sp "<sp_name>"
+ ```
+ 
+ Flags útiles:
+ - `--check-only` → solo valida, no escribe el scaffold.
+-- `--skip-discovery` → salta el paso 4 (sin acceso a Sybase o fuera de WSL).
++- `--skip-discovery` → salta el paso 4. Solo como contingencia: sin acceso a Sybase o si el discovery
++  no se completó (reportar el motivo). Con la bandera no se generan `discovery_queries.json` ni
++  `data_discovery.json`.
+ 
+ El script, en orden:
+ 1. **Valida** el formato contra la plantilla (encabezado, `### TC<numero>`, `RETURN <entero>` —o,
+@@ -151,8 +159,7 @@
+    DICCIONARIO (dummy "Pendiente") y EJECUCIÓN POR GRUPOS (dummy) insertados si no venían. El
+    contenido de negocio de banco queda intacto.
+ 4. **Discovery** (contra Sybase, si no se usó `--skip-discovery`): reusa los SELECT de los PRE de
+-  banco y los ejecuta vía `discover_data.py`, escribiendo en el mismo `auto/` cuando se habilite
+-  el discovery compatible:
++  banco y los ejecuta vía `discover_data.py` (solo lectura), escribiendo en el mismo `auto/`:
+    - `data_discovery.json` — resultado real de cada query (con `raw_result`).
+    - `discovery_queries.json` — 3 grupos: `queries[]` (SELECT verificados), `no_data[]` (PRE con
+      marcador NULL/vacío → N/A) y `pendientes_descifrado[]` (`{tc_id, motivo, prosa}` → el
