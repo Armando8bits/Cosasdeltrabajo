@@ -6,6 +6,7 @@ aplicación se leen de cobis..cl_errores (fuente de verdad); aquí solo hay cate
 
   python -X utf8 src/scripts/transformar_tc.py exec        --documento <doc> --tc TC01 --servidor-esperado SYBASE02
   python -X utf8 src/scripts/transformar_tc.py clasificar  --codigo 2601 [--servidor-esperado SYBASE02]
+  python -X utf8 src/scripts/transformar_tc.py pre         --documento <doc> --tc TC01 --servidor-esperado SYBASE02 [--ejecutar-dml]
   python -X utf8 src/scripts/transformar_tc.py resultado   --documento <doc> --tc TC01 --tipo return --codigo 0 --descripcion "..."
   python -X utf8 src/scripts/transformar_tc.py limpiar     --documento <doc>
   python -X utf8 src/scripts/transformar_tc.py codificacion --documento <doc>
@@ -27,6 +28,9 @@ RESULTADO_RE = re.compile(r"^\*\*Resultado esperado:\*\*.*$", re.MULTILINE)
 RETURN_VAR_RE = re.compile(r"RETURN\s+@w_return", re.IGNORECASE)
 INTERROGACION_RE = re.compile(r"(?<=[A-Za-zÁÉÍÓÚÜáéíóúüñÑ])\?(?=[A-Za-zÁÉÍÓÚÜáéíóúüñÑ])")
 SQL_FENCE_RE = re.compile(r"```sql\s*\n(.*?)```", re.DOTALL)
+PRE_BLOQUE_RE = re.compile(r"\*\*PRE\s*[—–\-]\s*Estado requerido en BD:\*\*\s*```sql\s*\n(.*?)```", re.DOTALL)
+ESPERA_RE = re.compile(r"^[ \t]*--[ \t]*Espera:[ \t]*(filas|vac[ií]o)\b", re.MULTILINE | re.IGNORECASE)
+VERBOS_DML = ("INSERT", "UPDATE", "DELETE")
 ESCRITURA_BLOQUE_RE = re.compile(r"(?i)\b(insert|update|delete|drop|create|truncate|alter|grant|revoke)\b")
 
 # Categorías nativas de Sybase: no pertenecen a ningún SP. Código → (categoría, acción).
@@ -137,7 +141,7 @@ def revisar_codificacion(datos):
         return {"ok": False, "error": "no es UTF-8: %s" % exc, "caracteres_reemplazo": 0,
                 "interrogaciones_en_palabras": 0, "lineas": []}
     lineas = [i + 1 for i, linea in enumerate(texto.splitlines()) if INTERROGACION_RE.search(linea)]
-    reemplazo = texto.count("�")
+    reemplazo = texto.count("\ufffd")
     return {"ok": not lineas and reemplazo == 0, "caracteres_reemplazo": reemplazo,
             "interrogaciones_en_palabras": len(INTERROGACION_RE.findall(texto)), "lineas": lineas[:20]}
 
@@ -268,6 +272,216 @@ def ejecutar_tc(conectar, texto, tc, servidor_esperado):
             pass
 
 
+# ── pre: ¿el PRE devuelve (o afecta) lo que el caso espera? ──
+
+OK, VACIO_ACCIDENTAL, CON_FILAS_INESPERADAS = "OK", "VACIO_ACCIDENTAL", "CON_FILAS_INESPERADAS"
+SIN_ANOTACION, NO_VERIFICABLE, NO_EJECUTADO_DML, ERROR_SQL = "SIN_ANOTACION", "NO_VERIFICABLE", "NO_EJECUTADO_DML", "ERROR_SQL"
+ESTADOS_MALOS = (VACIO_ACCIDENTAL, CON_FILAS_INESPERADAS, ERROR_SQL)
+
+
+def bloque_pre(texto, tc):
+    """SQL del bloque PRE del caso, o None si no tiene."""
+    m = PRE_BLOQUE_RE.search(bloque_de(texto, tc))
+    return m.group(1).strip() if m else None
+
+
+def espera_de(pre_sql):
+    """'filas' | 'vacio' | None según la línea `-- Espera:` del PRE."""
+    m = ESPERA_RE.search(pre_sql or "")
+    if not m:
+        return None
+    return "vacio" if m.group(1).lower().startswith("vac") else "filas"
+
+
+def _lotes(sql):
+    lotes, actual = [], []
+    for linea in (sql or "").splitlines():
+        if linea.strip().upper() == "GO":
+            if "".join(actual).strip():
+                lotes.append("\n".join(actual))
+            actual = []
+        else:
+            actual.append(linea)
+    if "".join(actual).strip():
+        lotes.append("\n".join(actual))
+    return lotes
+
+
+def _valor_espera(m):
+    return "vacio" if m.group(1).lower().startswith("vac") else "filas"
+
+
+def sentencias_pre(pre_sql):
+    """[(verbo, texto, espera)] o None si no es separable con seguridad.
+
+    Cada línea `-- Espera:` vale para las sentencias que le siguen hasta la próxima anotación (así una
+    consulta de línea base puede llevar `-- Espera: filas` dentro de un PRE que espera vacío). Lo que
+    quede antes de la primera anotación hereda el valor de esa primera anotación."""
+    import sql_readonly_guard as guard
+    segmentos, actual, lineas = [], espera_de(pre_sql), []
+    for linea in (pre_sql or "").splitlines():
+        m = ESPERA_RE.match(linea)
+        if m:
+            segmentos.append((actual, "\n".join(lineas)))
+            actual, lineas = _valor_espera(m), []
+        else:
+            lineas.append(linea)
+    segmentos.append((actual, "\n".join(lineas)))
+    sentencias = []
+    for espera, texto in segmentos:
+        for lote in _lotes(texto):
+            limpio = guard.strip_sql_comments(lote)
+            if not limpio.strip():
+                continue
+            if "@" in limpio:  # variables: el lote no se puede partir sin perder su contexto
+                return None
+            partes = guard.split_sql_statements(limpio)
+            if not partes:
+                return None
+            for parte in partes:
+                m = re.match(r"\s*([A-Za-z]+)\b", parte)
+                sentencias.append(((m.group(1).upper() if m else ""), parte.strip(), espera))
+    return sentencias
+
+
+def es_vacio(tabla):
+    """Un SELECT es 'vacío' si no trae filas, o si trae una sola fila con todo numérico en 0 (COUNT/EXISTS)."""
+    filas = tabla["filas"]
+    if not filas:
+        return True
+    if len(filas) == 1:
+        try:
+            return all(v is not None and float(v) == 0 for v in filas[0])
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
+def veredicto_select(espera, tabla):
+    if espera is None:
+        return SIN_ANOTACION
+    vacio = es_vacio(tabla)
+    if espera == "filas":
+        return VACIO_ACCIDENTAL if vacio else OK
+    return OK if vacio else CON_FILAS_INESPERADAS
+
+
+def veredicto_dml(verbo, espera, afectadas):
+    """UPDATE/INSERT deben afectar filas. DELETE: 0 filas solo es normal si el PRE declara que espera vacío."""
+    if afectadas is None:
+        return NO_VERIFICABLE
+    if afectadas > 0:
+        return OK
+    if verbo == "DELETE" and espera == "vacio":
+        return OK
+    return VACIO_ACCIDENTAL
+
+
+def evaluar_pre(ejecutar_lote, conn, pre_sql, ejecutar_dml=False, prohibidas=None, escritura=None):
+    """Ejecuta cada sentencia del PRE por separado (misma conexión) y la compara con `-- Espera:`.
+    Los SELECT son de solo lectura. El DML solo corre con ejecutar_dml=True (fixture autorizado)."""
+    import sql_readonly_guard as guard
+    espera = espera_de(pre_sql)
+    sentencias = sentencias_pre(pre_sql)
+    salida = {"espera": espera, "sentencias": [], "estado": OK}
+    if sentencias is None:
+        salida["estado"] = NO_VERIFICABLE
+        salida["motivo"] = "el PRE usa variables o no se puede separar en sentencias"
+        return salida
+    for n, (verbo, texto, esp) in enumerate(sentencias, 1):
+        item = {"n": n, "verbo": verbo, "espera": esp}
+        if verbo == "SELECT":
+            seguro, _ = guard.is_strictly_readonly_query(texto)
+            if not seguro:
+                item["estado"] = NO_VERIFICABLE
+            else:
+                res = ejecutar_lote(conn, texto)
+                if res["errores"]:
+                    item["estado"], item["mensajes"] = ERROR_SQL, [m["texto"] for m in res["mensajes"]]
+                elif not res["resultados"]:
+                    item["estado"] = NO_VERIFICABLE
+                else:
+                    tabla = res["resultados"][0]
+                    item["filas"] = len(tabla["filas"])
+                    item["estado"] = veredicto_select(esp, tabla)
+        elif verbo in VERBOS_DML:
+            if prohibidas is not None and prohibidas.search(texto):
+                item["estado"] = NO_VERIFICABLE
+            elif not ejecutar_dml:
+                item["estado"] = NO_EJECUTADO_DML
+            else:
+                res = ejecutar_lote(conn, texto)
+                if res["errores"]:
+                    item["estado"], item["mensajes"] = ERROR_SQL, [m["texto"] for m in res["mensajes"]]
+                else:
+                    afectadas = res["updates"][0] if res["updates"] else None
+                    item["afectadas"] = afectadas
+                    item["estado"] = veredicto_dml(verbo, esp, afectadas)
+        else:
+            item["estado"] = NO_VERIFICABLE
+        salida["sentencias"].append(item)
+    estados = [i["estado"] for i in salida["sentencias"]]
+    for malo in ESTADOS_MALOS:
+        if malo in estados:
+            salida["estado"] = malo
+            return salida
+    if espera is None and any(v == "SELECT" for v, _, _ in sentencias):
+        salida["estado"] = SIN_ANOTACION
+    elif NO_VERIFICABLE in estados or NO_EJECUTADO_DML in estados:
+        salida["estado"] = NO_VERIFICABLE
+    return salida
+
+
+def verificar_pre(conectar, texto, tc, servidor_esperado, ejecutar_dml=False):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ejecutar_casos_qa as eq
+    pre = bloque_pre(texto, tc)
+    if pre is None:
+        return {"tc": tc, "estado": SIN_ANOTACION, "motivo": "el caso no trae bloque PRE", "sentencias": []}
+    conn = conectar()
+    try:
+        servidor = (eq.escalar(eq.ejecutar_lote(conn, "SELECT @@servername")) or "").strip()
+        if not eq.servidor_permitido(servidor, servidor_esperado):
+            return {"tc": tc, "estado": "SERVIDOR_NO_PERMITIDO", "servidor": servidor, "sentencias": []}
+        res = evaluar_pre(eq.ejecutar_lote, conn, pre, ejecutar_dml=ejecutar_dml, prohibidas=eq.PROHIBIDAS_RE)
+        res["tc"] = tc
+        return res
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001 - cierre best-effort
+            pass
+
+
+# ── coherencia de la anotación `-- Espera:` con el caso (heurística, solo avisa) ──
+
+PALABRAS_AUSENCIA = re.compile(r"(?i)\b(inexistent\w*|no existe\w*|sin\s+(?:cuenta|fila|registro|dato)\w*|ausen\w*|no encontrad\w*)")
+
+
+def avisos_espera(texto):
+    """[aviso] de PRE sin `-- Espera:` o con una anotación que contradice el propósito del caso."""
+    avisos = []
+    for tc in bloques(texto):
+        bloque = bloque_de(texto, tc)
+        pre = bloque_pre(texto, tc)
+        if pre is None:
+            continue
+        espera = espera_de(pre)
+        if espera is None:
+            avisos.append("%s: el PRE no declara `-- Espera: filas|vacio`" % tc)
+            continue
+        titulo = bloque.splitlines()[0]
+        resultado = RESULTADO_RE.search(bloque)
+        resultado = resultado.group(0) if resultado else ""
+        ausencia = bool(PALABRAS_AUSENCIA.search(titulo))
+        exito = bool(re.search(r"RETURN\s+0\b", resultado))
+        if espera == "vacio" and exito and not ausencia:
+            avisos.append("%s: `Espera: vacio` en un caso de éxito (RETURN 0) cuyo título no habla de ausencia" % tc)
+        if espera == "filas" and ausencia:
+            avisos.append("%s: `Espera: filas` en un caso cuyo título habla de ausencia" % tc)
+    return avisos
+
+
 # ── línea de comandos ──
 
 def _leer(ruta):
@@ -310,6 +524,12 @@ def main(argv=None, conectar=None):
     s.add_argument("--razon", default="")
     s.add_argument("--evidencia", action="append", default=[])
     s.add_argument("--output", action="append", default=[], help="nombre=valor")
+    s = sub.add_parser("pre")
+    s.add_argument("--documento", required=True)
+    s.add_argument("--tc", required=True)
+    s.add_argument("--servidor-esperado", required=True)
+    s.add_argument("--ejecutar-dml", action="store_true",
+                   help="ejecuta también el INSERT/UPDATE/DELETE del PRE (fixture en SYBASE02); sin esto solo se leen los SELECT")
     s = sub.add_parser("clasificar")
     s.add_argument("--codigo", required=True, type=int)
     s.add_argument("--servidor-esperado", default="")
@@ -337,6 +557,14 @@ def main(argv=None, conectar=None):
         res = ejecutar_tc(conectar, texto, args.tc, args.servidor_esperado)
         print(json.dumps(_json_safe(res), ensure_ascii=False, indent=2))
         return 0 if res["estado"] == "EJECUTADO" else 1
+    if args.comando == "pre":
+        if conectar is None:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import ejecutar_casos_qa as eq
+            conectar = eq.conectar_sybase
+        res = verificar_pre(conectar, texto, args.tc, args.servidor_esperado, ejecutar_dml=args.ejecutar_dml)
+        print(json.dumps(_json_safe(res), ensure_ascii=False, indent=2))
+        return 1 if res["estado"] in ESTADOS_MALOS + ("SERVIDOR_NO_PERMITIDO",) else 0
     if args.comando == "resultado":
         msg = tuple(int(x) for x in args.msg.split(",")) if args.msg else None
         outputs = dict(o.split("=", 1) for o in args.output) or None
@@ -358,7 +586,8 @@ def main(argv=None, conectar=None):
         return 0 if res["ok"] else 1
     if args.comando == "cierre":
         problemas = revisar_cierre(texto)
-        print(json.dumps({"resumen": resumen(texto), "problemas": problemas}, ensure_ascii=False, indent=2))
+        print(json.dumps({"resumen": resumen(texto), "problemas": problemas, "advertencias": avisos_espera(texto)},
+                         ensure_ascii=False, indent=2))
         return 0 if not problemas else 1
     return 2
 

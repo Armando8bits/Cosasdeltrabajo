@@ -162,7 +162,7 @@ El script, en orden:
   banco y los ejecuta vía `discover_data.py` (solo lectura), escribiendo en el mismo `auto/`:
    - `data_discovery.json` — resultado real de cada query (con `raw_result`).
    - `discovery_queries.json` — 3 grupos: `queries[]` (SELECT verificados), `no_data[]` (PRE con
-     marcador NULL/vacío → N/A) y `pendientes_descifrado[]` (`{tc_id, motivo, prosa}` → el
+     marcador NULL/vacío o `-- Espera: vacio` → N/A) y `pendientes_descifrado[]` (`{tc_id, motivo, prosa}` → el
      agente-02 debe traducirlos).
    El paso 4 no bloquea el resultado: si faltan credenciales o no se puede extraer la base, emite
    WARN y deja `discovery_queries.json` listo (el script sigue devolviendo PASS del formato).

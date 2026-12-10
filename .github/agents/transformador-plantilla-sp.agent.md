@@ -239,6 +239,7 @@ GO
 
 **TC de error (antes del routing)**:
 ```sql
+-- Espera: {filas|vacio}
 SELECT {campo_condicion}
 FROM {tabla}
 WHERE {filtro}
@@ -247,12 +248,14 @@ WHERE {filtro}
 
 **TC exitoso ruta AHO**:
 ```sql
+-- Espera: filas
 -- VERIFICADO BD: ah_cta_banco='{cta}', ah_estado='A'
 SELECT ah_cta_banco, ah_estado, ah_cat_labis
 FROM cob_ahorros..ah_cuenta
 WHERE ah_cta_banco = '{cta}'
 -- Condicion: fila existe AND ah_estado = 'A'
 -- Capturar baseline:
+-- Espera: filas
 SELECT MAX(tm_hora) AS hora_pre
 FROM cob_ahorros..ah_tran_monet
 WHERE tm_cta_banco = '{cta}'
@@ -260,12 +263,14 @@ WHERE tm_cta_banco = '{cta}'
 
 **TC exitoso ruta VI**:
 ```sql
+-- Espera: filas
 -- VERIFICADO BD: vi_cta_banco='{cta}', vi_prod_banc=13, vi_estado='A'
 SELECT vi_cta_banco, vi_prod_banc, vi_estado
 FROM cob_virtuales..vi_cuenta
 WHERE vi_cta_banco = '{cta}'
 -- Condicion: fila existe AND vi_prod_banc = 13
 -- Capturar baseline:
+-- Espera: filas
 SELECT MAX(tm_hora) AS hora_pre
 FROM cob_virtuales..vi_tran_monet
 WHERE tm_cta_banco = '{cta}'
@@ -333,7 +338,7 @@ Después de generar el documento, ejecutar el SP para cada TC con cuenta real.
 Máximo 4 iteraciones por caso. Cada iteración:
 
 1. **Elegir datos**: consultar el árbol de hijos y el grafo del SP (`src/scripts/datos_qa.py hijos <sp>`, contexto Graphify de profundidad 4) y el bloque `perfil-json` del mapa (`datos_qa.py perfil`). Estado de la lectura del grafo: `NO_INFORMADO`, `LEIDO_OK` o `LEIDO_CON_HALLAZGOS`.
-2. **Preparar fixture** solo en `SYBASE02` (test). Registrar la línea base de la secuencia antes del fixture.
+2. **Preparar fixture** solo en `SYBASE02` (test). Registrar la línea base de la secuencia antes del fixture. Comprobar el PRE con `transformar_tc.py pre` (con `--ejecutar-dml` solo cuando el fixture está autorizado y con su restauración): `VACIO_ACCIDENTAL` o `CON_FILAS_INESPERADAS` significan que los datos elegidos no sirven, así que volver al paso 1 sin ejecutar el EXEC.
 3. **EXEC** con los datos elegidos, con `transformar_tc.py exec` (5.3).
 4. **POST**: borrar solo lo creado por la ejecución (clave mayor que la línea base). Nunca borrar por `MAX()` ni por patrón amplio. Si el fixture modificó una fila existente (configuración, parámetro, cuenta), guardar el valor previo antes y restaurarlo al terminar. Verificar conteo 0 de filas nuevas y valores originales restaurados después. Si la restauración falla, notificarlo como novedad en el documento y en la respuesta, con la fila afectada y el valor que quedó, y recomendar probar el caso con otros datos de prueba que no requieran modificar esa fila.
 5. **Clasificar** el retorno con `transformar_tc.py clasificar` (5.4). Si el resultado es el esperado, cerrar el caso. Si no, volver al paso 1 con lo aprendido.
@@ -347,6 +352,7 @@ Los pasos mecánicos los hace el script; no se escribe ningún `_exec_*.py` ni s
 | Necesidad | Subcomando |
 |---|---|
 | Ejecutar el EXEC del TC tal como está en el documento (solo `SYBASE02`; rechaza SQL con escrituras o sentencias prohibidas) y obtener `return_code`, outputs y mensajes en JSON | `exec --documento <doc> --tc TCnn --servidor-esperado SYBASE02` |
+| Comprobar que el PRE devuelve (o afecta) lo que el caso espera: `OK`, `VACIO_ACCIDENTAL`, `CON_FILAS_INESPERADAS`, `SIN_ANOTACION`, `NO_VERIFICABLE` | `pre --documento <doc> --tc TCnn --servidor-esperado SYBASE02 [--ejecutar-dml]` |
 | Clasificar un código de error (categoría nativa y acción; para códigos de aplicación trae el texto de `cobis..cl_errores`, que es la fuente de verdad) | `clasificar --codigo <n> --servidor-esperado SYBASE02` |
 | Escribir la línea `**Resultado esperado:**` (`return`, `msg`, `error_hijo` o `no_ejecutado` con evidencia de cada iteración) | `resultado --documento <doc> --tc TCnn --tipo <tipo> ...` |
 | Eliminar `@o_x = NULL OUTPUT` | `limpiar --documento <doc>` |
@@ -380,7 +386,8 @@ Para cada retorno no cero o excepción, usar `clasificar` y seguir su acción. P
 13. **Fecha de diagnóstico**: incluir `YYYY-MM-DD` real en el header del documento.
 14. **Codificación**: UTF-8 en todo el flujo (`python -X utf8`). Verificar con `transformar_tc.py codificacion`; debe dar 0 `?` entre letras.
 15. **Ajuste de parámetros por ejecución real**: ver 5.3 (línea `Ajuste:`).
-16. **`RETURN @w_return`**: es solo un marcador interno de generación. El documento final NUNCA debe contenerlo.
+16. **Intención del PRE**: cada PRE lleva `-- Espera: filas` (necesita datos existentes) o `-- Espera: vacio` (busca ausencia a propósito). Una anotación vale para las sentencias que le siguen hasta la próxima; la línea base lleva su propio `-- Espera: filas`. Las ausencias se escriben como `COUNT`/`EXISTS` para que 0 sea un valor. La anotación se decide por el propósito del caso (rama objetivo y resultado esperado), no por lo que devolvió la ejecución.
+17. **`RETURN @w_return`**: es solo un marcador interno de generación. El documento final NUNCA debe contenerlo.
 
 ---
 
@@ -418,7 +425,7 @@ No finalizar si falla alguna de las siguientes reglas:
 4. Ningún TC contiene el marcador no resuelto `RETURN @w_return`.
 5. Separadores `---` colocados correctamente al final de cada TC y entre secciones.
 6. Todos los scripts temporales (`_diag_*.py`, `_exec_*.py`) eliminados del directorio `src/`.
-7. `transformar_tc.py cierre --documento <doc>` termina sin problemas (cubre 3, 4, 6, codificación, `NULL OUTPUT` y el validador). Su resumen de conteos es el que se informa.
+7. `transformar_tc.py cierre --documento <doc>` termina sin problemas (cubre 3, 4, 6, codificación, `NULL OUTPUT` y el validador). Su resumen de conteos es el que se informa. Sus `advertencias` (PRE sin `-- Espera:` o anotación que contradice el caso) se resuelven o se informan.
 
 ---
 

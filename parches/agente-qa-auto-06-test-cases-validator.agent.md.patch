@@ -1,0 +1,13 @@
+--- a/.github/agents/agente-qa-auto-06-test-cases-validator.agent.md
++++ b/.github/agents/agente-qa-auto-06-test-cases-validator.agent.md
+@@ -327,7 +327,9 @@
+      'la cuenta existe pero NO cumple el escenario: <condicion> vs raw <raw_result>').
+    - Solo si `raw_result` no trae una columna que la condicion menciona, re-ejecutar la query
+      completa contra Sybase para leerla.
+-3. TCs omitidos del discovery (marcador NO_DATA: NULL, cadena vacia) → N/A (no aplican dato real).
++3. TCs omitidos del discovery (marcador NO_DATA: NULL, cadena vacia, o `-- Espera: vacio` con motivo `espera_vacio`
++   en `no_data[]`) → N/A (no aplican dato real). Un PRE que declara `-- Espera: vacio` busca ausencia a proposito:
++   que no devuelva filas NO es FAIL. Un PRE sin anotacion que no devuelve dato sigue siendo FAIL V-DISCOVERY-01.
+ 
+ Si `data_discovery.json` / `discovery_queries.json` no existen (agente-05 no corrio discovery) →
+ WARN(GLOBAL, 'V-DISCOVERY-01', 'sin data_discovery — no se pudo verificar existencia de cuentas'),

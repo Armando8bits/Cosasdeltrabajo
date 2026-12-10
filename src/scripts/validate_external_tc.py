@@ -397,6 +397,10 @@ def scaffold(content, sp_name):
 # Un SELECT del PRE de banco que solo devuelve el marcador "sin dato" no verifica nada real.
 NO_DATA_MARKERS = ('SIN_PRECONDICION', 'SIN_EFECTO', 'SIN_DATO')
 
+# `-- Espera: vacio` declara que el PRE busca AUSENCIA a proposito (el transformador de plantilla lo escribe):
+# que no devuelva filas es el resultado correcto, no un dato faltante. Se trata como `no_data` (N/A en el 06).
+ESPERA_VACIO_RE = re.compile(r'(?im)^[ \t]*--[ \t]*Espera:[ \t]*vac[ií]o\b')
+
 
 def _extract_pre_blocks(content):
     """Devuelve [(tc_id, sql_pre_crudo), ...] leyendo el bloque PRE de cada TC del doc de banco."""
@@ -503,6 +507,9 @@ def build_discovery_queries(content):
             # PRE que es SOLO comentarios (prosa como comentario)
             prosa = '\n'.join(l.strip().lstrip('-').strip() for l in sql.split('\n') if l.strip())
             pendientes.append({'tc_id': tc_id, 'motivo': 'pre_solo_comentario', 'prosa': prosa})
+            continue
+        if ESPERA_VACIO_RE.search(sql):
+            no_data.append({'tc_id': tc_id, 'motivo': 'espera_vacio'})
             continue
         if any(mk in cuerpo.upper() for mk in NO_DATA_MARKERS):
             no_data.append({'tc_id': tc_id, 'motivo': 'marcador_sin_dato'})

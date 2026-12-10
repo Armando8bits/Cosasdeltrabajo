@@ -175,6 +175,191 @@ class EjecutarTest(unittest.TestCase):
         self.assertEqual(res["estado"], "SQL_NO_PERMITIDO")
 
 
+DOC_PRE = """# Casos
+
+### TC01 — Caso con entidad existente
+
+```sql
+EXEC @return_code = base..sp_x
+    @i_a = 1
+GO
+```
+
+**PRE — Estado requerido en BD:**
+```sql
+-- Espera: filas
+SELECT TOP 1 id FROM t WHERE k = 1
+```
+
+**Resultado esperado:** `RETURN 0`
+
+---
+
+### TC02 — Entidad inexistente
+
+```sql
+EXEC @return_code = base..sp_x
+GO
+```
+
+**PRE — Estado requerido en BD:**
+```sql
+-- Espera: vacio
+SELECT COUNT(1) AS n FROM t WHERE k = 99
+```
+
+**Resultado esperado:** `RETURN 5`
+
+---
+
+### TC03 — Sin anotacion
+
+```sql
+EXEC @return_code = base..sp_x
+GO
+```
+
+**PRE — Estado requerido en BD:**
+```sql
+SELECT TOP 1 id FROM t
+```
+
+**Resultado esperado:** `RETURN 0`
+"""
+
+
+class FalsoLote:
+    """ejecutar_lote simulado: devuelve tablas/conteos segun el texto de la sentencia."""
+
+    def __init__(self, tablas=None, updates=None, errores=0):
+        self.tablas = tablas or {}
+        self.updates = updates or {}
+        self.errores = errores
+        self.ejecutadas = []
+
+    def __call__(self, conn, sql):
+        self.ejecutadas.append(sql)
+        res = {"resultados": [], "updates": [], "mensajes": [], "errores": self.errores, "incompleto": False}
+        if self.errores:
+            res["mensajes"].append({"tipo": "ERROR", "numero": 207, "estado": "", "texto": "Invalid column name"})
+        for clave, tabla in self.tablas.items():
+            if clave in sql:
+                res["resultados"].append(tabla)
+        for clave, n in self.updates.items():
+            if clave in sql:
+                res["updates"].append(n)
+        return res
+
+
+def tabla(*filas, cols=("v",)):
+    return {"cols": list(cols), "filas": [list(f) for f in filas]}
+
+
+class PreTest(unittest.TestCase):
+    def evaluar(self, pre, falso, dml=False):
+        return t.evaluar_pre(falso, None, pre, ejecutar_dml=dml)
+
+    def test_espera_filas_con_filas_es_ok(self):
+        r = self.evaluar("-- Espera: filas\nSELECT id FROM t", FalsoLote({"FROM t": tabla(["1"])}))
+        self.assertEqual(r["estado"], t.OK)
+
+    def test_espera_filas_sin_filas_es_vacio_accidental(self):
+        r = self.evaluar("-- Espera: filas\nSELECT id FROM t", FalsoLote({"FROM t": tabla()}))
+        self.assertEqual(r["estado"], t.VACIO_ACCIDENTAL)
+
+    def test_espera_vacio_con_filas_es_inesperado(self):
+        r = self.evaluar("-- Espera: vacio\nSELECT id FROM t", FalsoLote({"FROM t": tabla(["1"], ["2"])}))
+        self.assertEqual(r["estado"], t.CON_FILAS_INESPERADAS)
+
+    def test_count_en_cero_cuenta_como_vacio(self):
+        falso = FalsoLote({"COUNT": tabla(["0"], cols=("n",))})
+        self.assertEqual(self.evaluar("-- Espera: vacio\nSELECT COUNT(1) AS n FROM t", falso)["estado"], t.OK)
+        self.assertEqual(self.evaluar("-- Espera: filas\nSELECT COUNT(1) AS n FROM t", falso)["estado"],
+                         t.VACIO_ACCIDENTAL)
+
+    def test_count_mayor_que_cero_no_es_vacio(self):
+        falso = FalsoLote({"COUNT": tabla(["3"], cols=("n",))})
+        self.assertEqual(self.evaluar("-- Espera: vacio\nSELECT COUNT(1) AS n FROM t", falso)["estado"],
+                         t.CON_FILAS_INESPERADAS)
+
+    def test_sin_anotacion_no_clasifica(self):
+        r = self.evaluar("SELECT id FROM t", FalsoLote({"FROM t": tabla()}))
+        self.assertEqual(r["estado"], t.SIN_ANOTACION)
+
+    def test_linea_base_con_su_propia_anotacion(self):
+        pre = "-- Espera: vacio\nSELECT COUNT(1) AS n FROM t WHERE k = 1\n-- Espera: filas\nSELECT MAX(x) AS base FROM t"
+        falso = FalsoLote({"COUNT": tabla(["0"], cols=("n",)), "MAX": tabla(["7"], cols=("base",))})
+        r = self.evaluar(pre, falso)
+        self.assertEqual(r["estado"], t.OK)
+        self.assertEqual([i["espera"] for i in r["sentencias"]], ["vacio", "filas"])
+
+    def test_error_sql_se_informa(self):
+        r = self.evaluar("-- Espera: filas\nSELECT zzz FROM t", FalsoLote(errores=1))
+        self.assertEqual(r["estado"], t.ERROR_SQL)
+        self.assertIn("Invalid column name", r["sentencias"][0]["mensajes"][0])
+
+    def test_dml_no_se_ejecuta_sin_autorizacion(self):
+        falso = FalsoLote()
+        r = self.evaluar("-- Espera: filas\nUPDATE t SET a = 1 WHERE k = 1", falso)
+        self.assertEqual(r["sentencias"][0]["estado"], t.NO_EJECUTADO_DML)
+        self.assertEqual(falso.ejecutadas, [])
+        self.assertEqual(r["estado"], t.NO_VERIFICABLE)
+
+    def test_update_con_cero_filas_es_accidental(self):
+        r = self.evaluar("-- Espera: filas\nUPDATE t SET a = 1 WHERE k = 1", FalsoLote(updates={"UPDATE": 0}), dml=True)
+        self.assertEqual(r["estado"], t.VACIO_ACCIDENTAL)
+
+    def test_update_con_filas_es_ok(self):
+        r = self.evaluar("-- Espera: filas\nUPDATE t SET a = 1 WHERE k = 1", FalsoLote(updates={"UPDATE": 2}), dml=True)
+        self.assertEqual(r["estado"], t.OK)
+
+    def test_delete_con_cero_filas_depende_de_la_anotacion(self):
+        falso = FalsoLote(updates={"DELETE": 0})
+        self.assertEqual(self.evaluar("-- Espera: vacio\nDELETE FROM t WHERE k = 1", falso, dml=True)["estado"], t.OK)
+        self.assertEqual(self.evaluar("-- Espera: filas\nDELETE FROM t WHERE k = 1", falso, dml=True)["estado"],
+                         t.VACIO_ACCIDENTAL)
+
+    def test_pre_con_variables_no_es_verificable(self):
+        r = self.evaluar("-- Espera: filas\nSELECT id FROM t WHERE k = @x", FalsoLote())
+        self.assertEqual(r["estado"], t.NO_VERIFICABLE)
+
+    def test_verificar_pre_rechaza_otro_servidor(self):
+        import ejecutar_casos_qa as eq
+        original = eq.ejecutar_lote
+        eq.ejecutar_lote = lambda conn, sql: {"resultados": [{"cols": ["s"], "filas": [["PRODUCCION"]]}], "updates": [],
+                                              "mensajes": [], "errores": 0, "incompleto": False}
+        self.addCleanup(setattr, eq, "ejecutar_lote", original)
+
+        class Conn:
+            def close(self):
+                pass
+
+        res = t.verificar_pre(Conn, DOC_PRE, "TC01", "SYBASE02")
+        self.assertEqual(res["estado"], "SERVIDOR_NO_PERMITIDO")
+
+    def test_bloque_pre_y_espera(self):
+        self.assertEqual(t.espera_de(t.bloque_pre(DOC_PRE, "TC01")), "filas")
+        self.assertEqual(t.espera_de(t.bloque_pre(DOC_PRE, "TC02")), "vacio")
+        self.assertIsNone(t.espera_de(t.bloque_pre(DOC_PRE, "TC03")))
+
+
+class AvisosEsperaTest(unittest.TestCase):
+    def test_avisa_pre_sin_anotacion(self):
+        avisos = t.avisos_espera(DOC_PRE)
+        self.assertTrue(any(a.startswith("TC03") and "no declara" in a for a in avisos))
+
+    def test_titulo_de_ausencia_con_espera_vacio_no_avisa(self):
+        self.assertFalse(any(a.startswith("TC02") for a in t.avisos_espera(DOC_PRE)))
+
+    def test_espera_vacio_en_caso_de_exito_avisa(self):
+        doc = DOC_PRE.replace("-- Espera: filas", "-- Espera: vacio", 1)
+        self.assertTrue(any(a.startswith("TC01") and "Espera: vacio" in a for a in t.avisos_espera(doc)))
+
+    def test_espera_filas_en_caso_de_ausencia_avisa(self):
+        doc = DOC_PRE.replace("-- Espera: vacio", "-- Espera: filas", 1)
+        self.assertTrue(any(a.startswith("TC02") and "Espera: filas" in a for a in t.avisos_espera(doc)))
+
+
 class CliTest(unittest.TestCase):
     def test_limpiar_y_resultado_sobre_archivo(self):
         with TemporaryDirectory() as d:
