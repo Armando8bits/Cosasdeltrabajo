@@ -1,8 +1,6 @@
-diff --git a/.github/agents/transformador-plantilla-sp.agent.md b/.github/agents/transformador-plantilla-sp.agent.md
-index 242e062..c662ac5 100644
 --- a/.github/agents/transformador-plantilla-sp.agent.md
 +++ b/.github/agents/transformador-plantilla-sp.agent.md
-@@ -323,84 +323,43 @@ Después de generar el documento, ejecutar el SP para cada TC con cuenta real.
+@@ -323,84 +323,43 @@
  
  **EJECUTAR** cuando la cuenta es real (existe en `ah_cuenta` o `vi_cuenta`).
  
@@ -24,12 +22,7 @@ index 242e062..c662ac5 100644
 -import sys, os
 -sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 -from config.coneccion import get_connection
-+1. **Elegir datos**: consultar el árbol de hijos y el grafo del SP (`src/scripts/datos_qa.py hijos <sp>`, contexto Graphify de profundidad 4) y el bloque `perfil-json` del mapa (`datos_qa.py perfil`). Estado de la lectura del grafo: `NO_INFORMADO`, `LEIDO_OK` o `LEIDO_CON_HALLAZGOS`.
-+2. **Preparar fixture** solo en `SYBASE02` (test). Registrar la línea base de la secuencia antes del fixture.
-+3. **EXEC** con los datos elegidos, con `transformar_tc.py exec` (5.3).
-+4. **POST**: borrar solo lo creado por la ejecución (clave mayor que la línea base). Nunca borrar por `MAX()` ni por patrón amplio. Si el fixture modificó una fila existente (configuración, parámetro, cuenta), guardar el valor previo antes y restaurarlo al terminar. Verificar conteo 0 de filas nuevas y valores originales restaurados después. Si la restauración falla, notificarlo como novedad en el documento y en la respuesta, con la fila afectada y el valor que quedó, y recomendar probar el caso con otros datos de prueba que no requieran modificar esa fila.
-+5. **Clasificar** el retorno con `transformar_tc.py clasificar` (5.4). Si el resultado es el esperado, cerrar el caso. Si no, volver al paso 1 con lo aprendido.
- 
+-
 -conn = get_connection()
 -stmt = conn.jconn.createStatement()
 -stmt.setQueryTimeout(180)
@@ -62,19 +55,31 @@ index 242e062..c662ac5 100644
 -        if stmt.getUpdateCount() == -1:
 -            break
 -    has_rs = stmt.getMoreResults()
-+**NUNCA** dejar `RETURN @w_return` visible en el documento final.
- 
+-
 -stmt.close()
 -conn.close()
 -print(result)
 -```
-+### 5.3 Herramienta de ejecución y registro: `src/scripts/transformar_tc.py`
++1. **Elegir datos**: consultar el árbol de hijos y el grafo del SP (`src/scripts/datos_qa.py hijos <sp>`, contexto Graphify de profundidad 4) y el bloque `perfil-json` del mapa (`datos_qa.py perfil`). Estado de la lectura del grafo: `NO_INFORMADO`, `LEIDO_OK` o `LEIDO_CON_HALLAZGOS`.
++2. **Preparar fixture** solo en `SYBASE02` (test). Registrar la línea base de la secuencia antes del fixture.
++3. **EXEC** con los datos elegidos, con `transformar_tc.py exec` (5.3).
++4. **POST**: borrar solo lo creado por la ejecución (clave mayor que la línea base). Nunca borrar por `MAX()` ni por patrón amplio. Si el fixture modificó una fila existente (configuración, parámetro, cuenta), guardar el valor previo antes y restaurarlo al terminar. Verificar conteo 0 de filas nuevas y valores originales restaurados después. Si la restauración falla, notificarlo como novedad en el documento y en la respuesta, con la fila afectada y el valor que quedó, y recomendar probar el caso con otros datos de prueba que no requieran modificar esa fila.
++5. **Clasificar** el retorno con `transformar_tc.py clasificar` (5.4). Si el resultado es el esperado, cerrar el caso. Si no, volver al paso 1 con lo aprendido.
  
 -Ejecutar: `python -u _exec_{sp_name}_{tc_id}.py`
 -Eliminar inmediatamente: `Remove-Item _exec_{sp_name}_{tc_id}.py`
-+Los pasos mecánicos los hace el script; no se escribe ningún `_exec_*.py` ni se arma el EXEC a mano. Todos los subcomandos usan `python -X utf8 src/scripts/transformar_tc.py`.
++**NUNCA** dejar `RETURN @w_return` visible en el documento final.
  
 -### 5.3 Actualización del resultado esperado
++### 5.3 Herramienta de ejecución y registro: `src/scripts/transformar_tc.py`
+ 
+-Reemplazar la línea `**Resultado esperado:**` con el valor real capturado:
++Los pasos mecánicos los hace el script; no se escribe ningún `_exec_*.py` ni se arma el EXEC a mano. Todos los subcomandos usan `python -X utf8 src/scripts/transformar_tc.py`.
+ 
+-**Ejecución exitosa o falla controlada** (`return_code` disponible):
+-```
+-`RETURN {return_code}` — {descripcion_original} (verificado {YYYY-MM-DD}). `o_neto={o_neto}`, `o_ssn={o_ssn}`.
+-```
 +| Necesidad | Subcomando |
 +|---|---|
 +| Ejecutar el EXEC del TC tal como está en el documento (solo `SYBASE02`; rechaza SQL con escrituras o sentencias prohibidas) y obtener `return_code`, outputs y mensajes en JSON | `exec --documento <doc> --tc TCnn --servidor-esperado SYBASE02` |
@@ -84,20 +89,14 @@ index 242e062..c662ac5 100644
 +| Verificar UTF-8 y que no haya `?` en lugar de acentos | `codificacion --documento <doc>` |
 +| Verificación final y resumen de conteos | `cierre --documento <doc>` |
  
--Reemplazar la línea `**Resultado esperado:**` con el valor real capturado:
-+Lo que sigue siendo tuyo: elegir los datos desde la BD, diseñar el fixture y el POST, decidir el ajuste de parámetros y redactar el cierre.
- 
--**Ejecución exitosa o falla controlada** (`return_code` disponible):
--```
--`RETURN {return_code}` — {descripcion_original} (verificado {YYYY-MM-DD}). `o_neto={o_neto}`, `o_ssn={o_ssn}`.
--```
-+**Ajuste de parámetros por ejecución real**: si el EXEC falla por el valor elegido (validación previa, FK, NOT NULL) y no por el SP, cambiar el parámetro, reejecutar y dejar en el caso una línea `Ajuste:` con valor anterior, valor nuevo y motivo. Los valores salen de la BD, nunca de una suposición.
- 
 -**SP lanza excepción via sp_cerror/raiserror**:
 -```
 -`RETURN error_hijo` — {sp_hijo}: {mensaje_error} ({YYYY-MM-DD}). {nota_contexto}.
 -```
--
++Lo que sigue siendo tuyo: elegir los datos desde la BD, diseñar el fixture y el POST, decidir el ajuste de parámetros y redactar el cierre.
++
++**Ajuste de parámetros por ejecución real**: si el EXEC falla por el valor elegido (validación previa, FK, NOT NULL) y no por el SP, cambiar el parámetro, reejecutar y dejar en el caso una línea `Ajuste:` con valor anterior, valor nuevo y motivo. Los valores salen de la BD, nunca de una suposición.
+ 
 -### 5.4 Casos especiales
 +### 5.4 Clasificar el resultado
  
@@ -111,7 +110,7 @@ index 242e062..c662ac5 100644
  
  ---
  
-@@ -408,18 +367,20 @@ Reemplazar la línea `**Resultado esperado:**` con el valor real capturado:
+@@ -408,18 +367,20 @@
  
  1. **NO** incluir sección `## CONFIG` en el documento final.
  2. **NO** incluir sección `## DICCIONARIO SP-REST` ni lógica REST/gRPC.
@@ -138,7 +137,7 @@ index 242e062..c662ac5 100644
  
  ---
  
-@@ -457,3 +418,34 @@ No finalizar si falla alguna de las siguientes reglas:
+@@ -457,3 +418,35 @@
  4. Ningún TC contiene el marcador no resuelto `RETURN @w_return`.
  5. Separadores `---` colocados correctamente al final de cada TC y entre secciones.
  6. Todos los scripts temporales (`_diag_*.py`, `_exec_*.py`) eliminados del directorio `src/`.
@@ -172,4 +171,5 @@ index 242e062..c662ac5 100644
 +🟥 TARJETA ROJA — SIGUIENTE PASO SUGERIDO
 +- Resueltos: <TCs resueltos por el bucle, con su retorno>.
 +- Supuestos mantenidos: <TCs con su razón y evidencia de las 4 iteraciones>.
++- Ajuste adicional: <otro ajuste ejecutable por este mismo agente>.
 +```

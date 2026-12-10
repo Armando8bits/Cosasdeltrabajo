@@ -278,6 +278,16 @@ def _escribir(ruta, texto):
     Path(ruta).write_text(texto, encoding="utf-8", newline="")
 
 
+def _json_safe(valor):
+    if isinstance(valor, (str, int, float, bool)) or valor is None:
+        return valor
+    if isinstance(valor, dict):
+        return {str(k): _json_safe(v) for k, v in valor.items()}
+    if isinstance(valor, (list, tuple)):
+        return [_json_safe(v) for v in valor]
+    return str(valor)
+
+
 def main(argv=None, conectar=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -325,7 +335,7 @@ def main(argv=None, conectar=None):
             import ejecutar_casos_qa as eq
             conectar = eq.conectar_sybase
         res = ejecutar_tc(conectar, texto, args.tc, args.servidor_esperado)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
+        print(json.dumps(_json_safe(res), ensure_ascii=False, indent=2))
         return 0 if res["estado"] == "EJECUTADO" else 1
     if args.comando == "resultado":
         msg = tuple(int(x) for x in args.msg.split(",")) if args.msg else None

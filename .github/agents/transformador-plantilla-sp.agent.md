@@ -448,4 +448,5 @@ Formato mínimo recomendado:
 🟥 TARJETA ROJA — SIGUIENTE PASO SUGERIDO
 - Resueltos: <TCs resueltos por el bucle, con su retorno>.
 - Supuestos mantenidos: <TCs con su razón y evidencia de las 4 iteraciones>.
+- Ajuste adicional: <otro ajuste ejecutable por este mismo agente>.
 ```

@@ -41,6 +41,10 @@ import os
 import re
 import subprocess
 import tempfile
+try:
+    from dotenv import load_dotenv
+except ImportError:  # el validador no exige python-dotenv; sin el, solo usa el entorno ya cargado
+    load_dotenv = None
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PARSER = os.path.join(SCRIPT_DIR, 'parse_test_cases.py')
@@ -54,6 +58,24 @@ DICCIONARIO_DUMMY = (
     'Pendiente: se generara con agente-qa-auto-04-test-cases-config una vez '
     'exista el codigo Java del microservicio.'
 )
+
+
+def _ensure_sybase_env_from_root_env():
+    """Carga .env de la raiz y mapea DB_* -> SYBASE_* si SYBASE_* no estan definidas."""
+    project_root = os.path.dirname(SCRIPT_DIR)
+    if load_dotenv is not None:
+        load_dotenv(os.path.join(project_root, '.env'))
+
+    mappings = (
+        ('SYBASE_SERVER', 'DB_HOST'),
+        ('SYBASE_USER', 'DB_USER'),
+        ('SYBASE_PASS', 'DB_PASSWORD'),
+    )
+    for sybase_key, db_key in mappings:
+        if not os.getenv(sybase_key):
+            db_value = os.getenv(db_key)
+            if db_value:
+                os.environ[sybase_key] = db_value
 
 
 # ==========================================================================
@@ -565,6 +587,7 @@ def run_discovery(content, sp_name, database, out_dir):
     WARN (no bloquea). Los PRE en prosa/vacio quedan como `pendientes` para el agente-02.
     """
     import json as _json
+    _ensure_sybase_env_from_root_env()
     queries, no_data, pendientes = build_discovery_queries(content)
     q_path = os.path.join(out_dir, 'discovery_queries.json')
     os.makedirs(out_dir, exist_ok=True)
